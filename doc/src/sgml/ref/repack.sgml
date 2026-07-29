@@ -207,6 +207,13 @@ REPACK [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] USING
    inside a transaction block.
   </para>
 
+  <para>
+   This command does not populate an index created with
+   <link linkend="sql-createindex-with-no-data"><command>CREATE INDEX ... WITH
+   NO DATA</command></link>.  Such an index stays unpopulated until a
+   <command>REINDEX</command> naming it explicitly builds it.
+  </para>
+
   <refsect2 id="sql-repack-notes-on-clustering" xreflabel="Notes on Clustering">
    <title>Notes on Clustering</title>
 
