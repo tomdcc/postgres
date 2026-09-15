@@ -37,6 +37,7 @@ injection_points_isolation = [
   'repack_decode',
   'repack_dropped',
   'repack_missingval',
+  'repack_nodata',
   'repack_temporal',
   'repack_temporal_multirange',
   'repack_toast',
