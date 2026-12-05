@@ -73,7 +73,6 @@
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/injection_point.h"
-#include "utils/rangetypes.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
@@ -170,16 +169,13 @@ static bool ExecOnConflictSelect(ModifyTableContext *context,
 								 TupleTableSlot *excludedSlot,
 								 bool canSetTag,
 								 TupleTableSlot **returning);
-static void ExecForPortionOfLeftovers(ModifyTableContext *context,
-									  EState *estate,
-									  ResultRelInfo *resultRelInfo,
-									  ItemPointer tupleid);
 static TupleTableSlot *ExecPrepareTupleRouting(ModifyTableState *mtstate,
 											   EState *estate,
 											   PartitionTupleRouting *proute,
 											   ResultRelInfo *targetRelInfo,
 											   TupleTableSlot *slot,
-											   ResultRelInfo **partRelInfo);
+											   ResultRelInfo **partRelInfo,
+											   TupleTableSlot **tcs_original_insert_tuple);
 
 static TupleTableSlot *ExecMerge(ModifyTableContext *context,
 								 ResultRelInfo *resultRelInfo,
@@ -196,11 +192,6 @@ static TupleTableSlot *ExecMergeMatched(ModifyTableContext *context,
 static TupleTableSlot *ExecMergeNotMatched(ModifyTableContext *context,
 										   ResultRelInfo *resultRelInfo,
 										   bool canSetTag);
-static void ExecSetupTransitionCaptureState(ModifyTableState *mtstate, EState *estate);
-static void fireBSTriggers(ModifyTableState *node);
-static void fireASTriggers(ModifyTableState *node);
-static void ExecInitForPortionOf(ModifyTableState *mtstate, EState *estate,
-								 ResultRelInfo *resultRelInfo);
 
 
 /*
@@ -864,10 +855,6 @@ ExecGetUpdateNewTuple(ResultRelInfo *relinfo,
  *		*inserted_tuple is the tuple that's effectively inserted;
  *		*insert_destrel is the relation where it was inserted.
  *		These are only set on success.
- *
- *		This may change the currently active tuple conversion map in
- *		mtstate->mt_transition_capture, so the callers must take care to
- *		save the previous value to avoid losing track of it.
  * ----------------------------------------------------------------
  */
 static TupleTableSlot *
@@ -884,7 +871,8 @@ ExecInsert(ModifyTableContext *context,
 	List	   *recheckIndexes = NIL;
 	TupleTableSlot *planSlot = context->planSlot;
 	TupleTableSlot *result = NULL;
-	TransitionCaptureState *ar_insert_trig_tcs;
+	TransitionCaptureState *transition_capture;
+	TupleTableSlot *tcs_original_insert_tuple = NULL;
 	ModifyTable *node = (ModifyTable *) mtstate->ps.plan;
 	OnConflictAction onconflict = node->onConflictAction;
 	PartitionTupleRouting *proute = mtstate->mt_partition_tuple_routing;
@@ -900,7 +888,8 @@ ExecInsert(ModifyTableContext *context,
 
 		slot = ExecPrepareTupleRouting(mtstate, estate, proute,
 									   resultRelInfo, slot,
-									   &partRelInfo);
+									   &partRelInfo,
+									   &tcs_original_insert_tuple);
 		resultRelInfo = partRelInfo;
 	}
 
@@ -1294,30 +1283,30 @@ ExecInsert(ModifyTableContext *context,
 	 * if there is one. We need to do this separately for DELETE and INSERT
 	 * because they happen on different tables.
 	 */
-	ar_insert_trig_tcs = mtstate->mt_transition_capture;
-	if (mtstate->operation == CMD_UPDATE && mtstate->mt_transition_capture
-		&& mtstate->mt_transition_capture->tcs_update_new_table)
+	transition_capture = mtstate->mt_transition_capture;
+	if (transition_capture &&
+		(mtstate->operation == CMD_UPDATE ||
+		 (mtstate->operation == CMD_MERGE &&
+		  mtstate->mt_merge_action->mas_action->commandType == CMD_UPDATE)))
 	{
-		ExecARUpdateTriggers(estate, resultRelInfo,
-							 NULL, NULL,
-							 NULL,
-							 NULL,
-							 slot,
-							 NULL,
-							 mtstate->mt_transition_capture,
-							 false);
+		if (transition_capture->tcs_update_new_table)
+			ExecARUpdateTriggers(estate, resultRelInfo,
+								 NULL, NULL,
+								 NULL,
+								 NULL,
+								 slot,
+								 NULL,
+								 NULL,
+								 transition_capture,
+								 false);
 
-		/*
-		 * We've already captured the NEW TABLE row, so make sure any AR
-		 * INSERT trigger fired below doesn't capture it again.
-		 */
-		ar_insert_trig_tcs = NULL;
+		/* A moved row does not belong in the INSERT transition table. */
+		transition_capture = NULL;
 	}
 
 	/* AFTER ROW INSERT Triggers */
-	ExecARInsertTriggers(estate, resultRelInfo, slot, recheckIndexes,
-						 ar_insert_trig_tcs);
-
+	ExecARInsertTriggers(estate, resultRelInfo, slot, NULL,
+						 recheckIndexes, transition_capture);
 	list_free(recheckIndexes);
 
 	/*
@@ -1335,18 +1324,8 @@ ExecInsert(ModifyTableContext *context,
 	if (resultRelInfo->ri_WithCheckOptions != NIL)
 		ExecWithCheckOptions(WCO_VIEW_CHECK, resultRelInfo, slot, estate);
 
-	/*
-	 * Process RETURNING if present.
-	 *
-	 * If this is an UPDATE/DELETE ... FOR PORTION OF, we do not return the
-	 * leftover rows inserted by ExecForPortionOfLeftovers().  Note that we
-	 * must check mtstate->operation here, because we *do* want to process the
-	 * newly inserted row of a cross-partition UPDATE with a FOR PORTION OF
-	 * clause (ExecCrossPartitionUpdate() leaves mtstate->operation set to
-	 * CMD_UPDATE, whereas ExecForPortionOfLeftovers() sets it to CMD_INSERT).
-	 */
-	if (resultRelInfo->ri_projectReturning &&
-		!(node->forPortionOf && mtstate->operation == CMD_INSERT))
+	/* Process RETURNING if present */
+	if (resultRelInfo->ri_projectReturning)
 	{
 		TupleTableSlot *oldSlot = NULL;
 
@@ -1407,231 +1386,6 @@ ExecInsert(ModifyTableContext *context,
 }
 
 /* ----------------------------------------------------------------
- *		ExecForPortionOfLeftovers
- *
- *		Insert tuples for the untouched portion of a row in a FOR
- *		PORTION OF UPDATE/DELETE
- * ----------------------------------------------------------------
- */
-static void
-ExecForPortionOfLeftovers(ModifyTableContext *context,
-						  EState *estate,
-						  ResultRelInfo *resultRelInfo,
-						  ItemPointer tupleid)
-{
-	ModifyTableState *mtstate = context->mtstate;
-	ModifyTable *node = (ModifyTable *) mtstate->ps.plan;
-	ForPortionOfExpr *forPortionOf = (ForPortionOfExpr *) node->forPortionOf;
-	Datum		oldRange;
-	TypeCacheEntry *typcache;
-	ForPortionOfState *fpoState;
-	TupleTableSlot *oldtupleSlot;
-	TupleTableSlot *leftoverSlot;
-	TupleConversionMap *map = NULL;
-	HeapTuple	oldtuple = NULL;
-	CmdType		oldOperation;
-	TransitionCaptureState *oldTcs;
-	FmgrInfo	flinfo;
-	PgStat_FunctionCallUsage fcusage;
-	ReturnSetInfo rsi;
-	bool		didInit = false;
-	bool		shouldFree = false;
-	ResultRelInfo *rootRelInfo = mtstate->rootResultRelInfo;
-	bool		partitionRouting =
-		rootRelInfo &&
-		rootRelInfo->ri_RelationDesc->rd_rel->relkind == RELKIND_PARTITIONED_TABLE;
-
-	LOCAL_FCINFO(fcinfo, 2);
-
-	fpoState = resultRelInfo->ri_forPortionOf;
-	oldtupleSlot = fpoState->fp_Existing;
-	leftoverSlot = fpoState->fp_Leftover;
-
-	/*
-	 * Get the old pre-UPDATE/DELETE tuple. We will use its range to compute
-	 * untouched parts of history, and if necessary we will insert copies with
-	 * truncated start/end times.
-	 *
-	 * We have already locked the tuple in ExecUpdate/ExecDelete, and it has
-	 * passed EvalPlanQual. This ensures that concurrent updates in READ
-	 * COMMITTED can't insert conflicting temporal leftovers.
-	 *
-	 * It does *not* protect against concurrent update/deletes overlooking
-	 * each others' leftovers though. See our isolation tests for details
-	 * about that and a viable workaround.
-	 */
-	if (!table_tuple_fetch_row_version(resultRelInfo->ri_RelationDesc, tupleid, SnapshotAny, oldtupleSlot))
-		elog(ERROR, "failed to fetch tuple for FOR PORTION OF");
-
-	slot_getallattrs(oldtupleSlot);
-
-	/* Get the old range of the record being updated/deleted. */
-	if (oldtupleSlot->tts_isnull[fpoState->fp_rangeAttno - 1])
-		elog(ERROR, "found a NULL range in a temporal table");
-	oldRange = oldtupleSlot->tts_values[fpoState->fp_rangeAttno - 1];
-
-	/*
-	 * Get the range's type cache entry. This is worth caching for the whole
-	 * UPDATE/DELETE as range functions do.
-	 */
-
-	typcache = fpoState->fp_leftoverstypcache;
-	if (typcache == NULL)
-	{
-		typcache = lookup_type_cache(forPortionOf->rangeType, 0);
-		fpoState->fp_leftoverstypcache = typcache;
-	}
-
-	/*
-	 * Get the ranges to the left/right of the targeted range. We call a SETOF
-	 * support function and insert as many temporal leftovers as it gives us.
-	 * Although rangetypes have 0/1/2 leftovers, multiranges have 0/1, and
-	 * other types may have more.
-	 */
-
-	fmgr_info(forPortionOf->withoutPortionProc, &flinfo);
-	rsi.type = T_ReturnSetInfo;
-	rsi.econtext = mtstate->ps.ps_ExprContext;
-	rsi.expectedDesc = NULL;
-	rsi.allowedModes = (int) (SFRM_ValuePerCall);
-	rsi.returnMode = SFRM_ValuePerCall;
-	/* isDone is filled below */
-	rsi.setResult = NULL;
-	rsi.setDesc = NULL;
-
-	InitFunctionCallInfoData(*fcinfo, &flinfo, 2, InvalidOid, NULL, (Node *) &rsi);
-	fcinfo->args[0].value = oldRange;
-	fcinfo->args[0].isnull = false;
-	fcinfo->args[1].value = fpoState->fp_targetRange;
-	fcinfo->args[1].isnull = false;
-
-	/*
-	 * For partitioned tables, we must read leftovers with the tuple
-	 * descriptor of the child table, but insert into the root table to enable
-	 * tuple routing. So leftoverSlot is configured with the root's tuple
-	 * descriptor. But for traditional table inheritance, we don't need tuple
-	 * routing and just insert directly into the child table to preserve
-	 * child-specific columns. In that case, leftoverSlot uses the child's
-	 * (resultRelInfo) tuple descriptor.
-	 */
-	if (partitionRouting)
-	{
-		map = ExecGetChildToRootMap(resultRelInfo);
-		resultRelInfo = resultRelInfo->ri_RootResultRelInfo;
-	}
-
-	/*
-	 * Insert a leftover for each value returned by the without_portion helper
-	 * function
-	 */
-	while (true)
-	{
-		Datum		leftover;
-
-		/* Call the function one time */
-		pgstat_init_function_usage(fcinfo, &fcusage);
-
-		fcinfo->isnull = false;
-		rsi.isDone = ExprSingleResult;
-		leftover = FunctionCallInvoke(fcinfo);
-
-		pgstat_end_function_usage(&fcusage,
-								  rsi.isDone != ExprMultipleResult);
-
-		if (rsi.returnMode != SFRM_ValuePerCall)
-			elog(ERROR, "without_portion function violated function call protocol");
-
-		/* Are we done? */
-		if (rsi.isDone == ExprEndResult)
-			break;
-
-		if (fcinfo->isnull)
-			elog(ERROR, "got a null from without_portion function");
-
-		/*
-		 * Does the new Datum violate domain checks? Row-level CHECK
-		 * constraints are validated by ExecInsert, so we don't need to do
-		 * anything here for those.
-		 */
-		if (forPortionOf->isDomain)
-			domain_check(leftover, false, forPortionOf->rangeVar->vartype, NULL, NULL);
-
-		if (!didInit)
-		{
-			/*
-			 * Make a copy of the pre-UPDATE row. Then we'll overwrite the
-			 * range column below. Only partitioned targets need conversion to
-			 * the root table's format, because they reinsert through the root
-			 * relation for tuple routing.
-			 */
-			if (map != NULL)
-			{
-				leftoverSlot = execute_attr_map_slot(map->attrMap,
-													 oldtupleSlot,
-													 leftoverSlot);
-			}
-			else
-			{
-				oldtuple = ExecFetchSlotHeapTuple(oldtupleSlot, false, &shouldFree);
-				ExecForceStoreHeapTuple(oldtuple, leftoverSlot, false);
-			}
-
-			/*
-			 * Save some mtstate things so we can restore them below. XXX:
-			 * Should we create our own ModifyTableState instead?
-			 */
-			oldOperation = mtstate->operation;
-			mtstate->operation = CMD_INSERT;
-			oldTcs = mtstate->mt_transition_capture;
-
-			didInit = true;
-		}
-		else
-		{
-			/*
-			 * Re-copy the original row into leftoverSlot because ExecInsert
-			 * might pass leftoverSlot to BEFORE ROW INSERT triggers, which
-			 * can modify the slot contents.
-			 */
-			if (map != NULL)
-				execute_attr_map_slot(map->attrMap, oldtupleSlot, leftoverSlot);
-			else
-				ExecForceStoreHeapTuple(oldtuple, leftoverSlot, false);
-		}
-
-		leftoverSlot->tts_values[resultRelInfo->ri_forPortionOf->fp_rangeAttno - 1] = leftover;
-		leftoverSlot->tts_isnull[resultRelInfo->ri_forPortionOf->fp_rangeAttno - 1] = false;
-		ExecMaterializeSlot(leftoverSlot);
-
-		/*
-		 * The standard says that each temporal leftover should execute its
-		 * own INSERT statement, firing all statement and row triggers, but
-		 * skipping insert permission checks. Therefore we give each insert
-		 * its own transition table. If we just push & pop a new trigger level
-		 * for each insert, we get exactly what we need.
-		 *
-		 * We have to make sure that the inserts don't add to the ROW_COUNT
-		 * diagnostic or the command tag, so we pass false for canSetTag.
-		 */
-		AfterTriggerBeginQuery();
-		ExecSetupTransitionCaptureState(mtstate, estate);
-		fireBSTriggers(mtstate);
-		ExecInsert(context, resultRelInfo, leftoverSlot, false, NULL, NULL);
-		fireASTriggers(mtstate);
-		AfterTriggerEndQuery(estate);
-	}
-
-	if (didInit)
-	{
-		mtstate->operation = oldOperation;
-		mtstate->mt_transition_capture = oldTcs;
-
-		if (shouldFree)
-			heap_freetuple(oldtuple);
-	}
-}
-
-/* ----------------------------------------------------------------
  *		ExecBatchInsert
  *
  *		Insert multiple tuples in an efficient way.
@@ -1662,6 +1416,15 @@ ExecBatchInsert(ModifyTableState *mtstate,
 																  planSlots,
 																  &numInserted);
 
+	/*
+	 * XXX An FDW may report more rows than we gave it, which would lead to
+	 * buffer overruns in the loop below.  We clamp the count so that
+	 * statements that happen to work today keep working, at the cost of
+	 * misreporting the number of rows.  This is a stopgap; a proper fix means
+	 * reworking the batch insert API.
+	 */
+	numInserted = Min(numInserted, numSlots);
+
 	for (i = 0; i < numInserted; i++)
 	{
 		slot = rslots[i];
@@ -1673,7 +1436,7 @@ ExecBatchInsert(ModifyTableState *mtstate,
 		slot->tts_tableOid = RelationGetRelid(resultRelInfo->ri_RelationDesc);
 
 		/* AFTER ROW INSERT Triggers */
-		ExecARInsertTriggers(estate, resultRelInfo, slot, NIL,
+		ExecARInsertTriggers(estate, resultRelInfo, slot, NULL, NIL,
 							 mtstate->mt_transition_capture);
 
 		/*
@@ -1788,8 +1551,7 @@ ExecDeleteAct(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
  *
  * Closing steps of tuple deletion; this invokes AFTER FOR EACH ROW triggers,
  * including the UPDATE triggers if the deletion is being done as part of a
- * cross-partition tuple move. It also inserts temporal leftovers from a
- * DELETE FOR PORTION OF.
+ * cross-partition tuple move.
  */
 static void
 ExecDeleteEpilogue(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
@@ -1797,7 +1559,7 @@ ExecDeleteEpilogue(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 {
 	ModifyTableState *mtstate = context->mtstate;
 	EState	   *estate = context->estate;
-	TransitionCaptureState *ar_delete_trig_tcs;
+	TransitionCaptureState *transition_capture;
 
 	/*
 	 * If this delete is the result of a partition key update that moved the
@@ -1805,30 +1567,23 @@ ExecDeleteEpilogue(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 	 * if there is one. We need to do this separately for DELETE and INSERT
 	 * because they happen on different tables.
 	 */
-	ar_delete_trig_tcs = mtstate->mt_transition_capture;
-	if (mtstate->operation == CMD_UPDATE && mtstate->mt_transition_capture &&
-		mtstate->mt_transition_capture->tcs_update_old_table)
+	transition_capture = mtstate->mt_transition_capture;
+	if (transition_capture && changingPart)
 	{
-		ExecARUpdateTriggers(estate, resultRelInfo,
-							 NULL, NULL,
-							 tupleid, oldtuple,
-							 NULL, NULL, mtstate->mt_transition_capture,
-							 false);
+		if (transition_capture->tcs_update_old_table)
+			ExecARUpdateTriggers(estate, resultRelInfo,
+								 NULL, NULL,
+								 tupleid, oldtuple,
+								 NULL, NULL, NIL, transition_capture,
+								 false);
 
-		/*
-		 * We've already captured the OLD TABLE row, so make sure any AR
-		 * DELETE trigger fired below doesn't capture it again.
-		 */
-		ar_delete_trig_tcs = NULL;
+		/* A moved row does not belong in the DELETE transition table. */
+		transition_capture = NULL;
 	}
-
-	/* Compute temporal leftovers in FOR PORTION OF */
-	if (((ModifyTable *) context->mtstate->ps.plan)->forPortionOf)
-		ExecForPortionOfLeftovers(context, estate, resultRelInfo, tupleid);
 
 	/* AFTER ROW DELETE Triggers */
 	ExecARDeleteTriggers(estate, resultRelInfo, tupleid, oldtuple,
-						 ar_delete_trig_tcs, changingPart);
+						 transition_capture, changingPart);
 }
 
 /* ----------------------------------------------------------------
@@ -2251,10 +2006,7 @@ ExecCrossPartitionUpdate(ModifyTableContext *context,
 	if (resultRelInfo == mtstate->rootResultRelInfo)
 		ExecPartitionCheckEmitError(resultRelInfo, slot, estate);
 
-	/*
-	 * Initialize tuple routing info if not already done. Note whatever we do
-	 * here must be done in ExecInitModifyTable for FOR PORTION OF as well.
-	 */
+	/* Initialize tuple routing info if not already done. */
 	if (mtstate->mt_partition_tuple_routing == NULL)
 	{
 		Relation	rootRel = mtstate->rootResultRelInfo->ri_RelationDesc;
@@ -2357,13 +2109,6 @@ ExecCrossPartitionUpdate(ModifyTableContext *context,
 	context->cpUpdateReturningSlot =
 		ExecInsert(context, mtstate->rootResultRelInfo, slot, canSetTag,
 				   inserted_tuple, insert_destrel);
-
-	/*
-	 * Reset the transition state that may possibly have been written by
-	 * INSERT.
-	 */
-	if (mtstate->mt_transition_capture)
-		mtstate->mt_transition_capture->tcs_original_insert_tuple = NULL;
 
 	/* We're done moving. */
 	return true;
@@ -2604,8 +2349,7 @@ lreplace:
  * ExecUpdateEpilogue -- subroutine for ExecUpdate
  *
  * Closing steps of updating a tuple.  Must be called if ExecUpdateAct
- * returns indicating that the tuple was updated. It also inserts temporal
- * leftovers from an UPDATE FOR PORTION OF.
+ * returns indicating that the tuple was updated.
  */
 static void
 ExecUpdateEpilogue(ModifyTableContext *context, UpdateContext *updateCxt,
@@ -2627,14 +2371,10 @@ ExecUpdateEpilogue(ModifyTableContext *context, UpdateContext *updateCxt,
 											   NULL);
 	}
 
-	/* Compute temporal leftovers in FOR PORTION OF */
-	if (((ModifyTable *) context->mtstate->ps.plan)->forPortionOf)
-		ExecForPortionOfLeftovers(context, context->estate, resultRelInfo, tupleid);
-
 	/* AFTER ROW UPDATE Triggers */
 	ExecARUpdateTriggers(context->estate, resultRelInfo,
 						 NULL, NULL,
-						 tupleid, oldtuple, slot,
+						 tupleid, oldtuple, slot, NULL,
 						 recheckIndexes,
 						 mtstate->operation == CMD_INSERT ?
 						 mtstate->mt_oc_transition_capture :
@@ -2723,7 +2463,7 @@ ExecCrossPartitionUpdateForeignKey(ModifyTableContext *context,
 	/* Perform the root table's triggers. */
 	ExecARUpdateTriggers(context->estate,
 						 rootRelInfo, sourcePartInfo, destPartInfo,
-						 tupleid, NULL, newslot, NIL, NULL, true);
+						 tupleid, NULL, newslot, NULL, NIL, NULL, true);
 }
 
 /* ----------------------------------------------------------------
@@ -3192,6 +2932,45 @@ ExecOnConflictUpdate(ModifyTableContext *context,
 	 */
 	ExecCheckTupleVisible(context->estate, relation, existing);
 
+	if (resultRelInfo->ri_WithCheckOptions != NIL)
+	{
+		/*
+		 * Check target's existing tuple against the security quals that
+		 * determine whether the user is allowed to see and update it.  This
+		 * must happen before the ON CONFLICT WHERE clause is evaluated below,
+		 * since that clause is supplied by the user and could otherwise be
+		 * used to read a row that the user has no right to see.
+		 *
+		 * The rewriter creates UPDATE RLS checks/WCOs for UPDATE security
+		 * quals, and stores them as WCOs of "kind" WCO_RLS_CONFLICT_CHECK.
+		 * Since SELECT permission on the target table is always required for
+		 * INSERT ... ON CONFLICT DO UPDATE, the rewriter also adds SELECT RLS
+		 * checks/WCOs for SELECT security quals, using WCOs of the same kind,
+		 * and this check enforces them too.
+		 *
+		 * The rewriter also creates WCOs of "kind" WCO_VIEW_CONFLICT_CHECK
+		 * from the quals of any auto-updatable view the target relation was
+		 * reached through, so that the existing tuple must be visible through
+		 * each such view.  The checks run from the inside out: RLS first,
+		 * then each view's quals, innermost first (the rewriter lists them in
+		 * that order), and then finally the ON CONFLICT WHERE clause.  That
+		 * way a view's quals never see a row that the base relation or an
+		 * inner view hides, and the WHERE clause won't either.
+		 *
+		 * The rewriter will also have associated UPDATE-applicable straight
+		 * RLS checks/WCOs for the benefit of the ExecUpdate() call that
+		 * follows.  INSERTs and UPDATEs naturally have mutually exclusive WCO
+		 * kinds, so there is no danger of spurious over-enforcement in the
+		 * INSERT or UPDATE path.
+		 */
+		ExecWithCheckOptions(WCO_RLS_CONFLICT_CHECK, resultRelInfo,
+							 existing,
+							 mtstate->ps.state);
+		ExecWithCheckOptions(WCO_VIEW_CONFLICT_CHECK, resultRelInfo,
+							 existing,
+							 mtstate->ps.state);
+	}
+
 	/*
 	 * Make tuple and any needed join variables available to ExecQual and
 	 * ExecProject.  The EXCLUDED tuple is installed in ecxt_innertuple, while
@@ -3208,30 +2987,6 @@ ExecOnConflictUpdate(ModifyTableContext *context,
 		ExecClearTuple(existing);	/* see return below */
 		InstrCountFiltered1(&mtstate->ps, 1);
 		return true;			/* done with the tuple */
-	}
-
-	if (resultRelInfo->ri_WithCheckOptions != NIL)
-	{
-		/*
-		 * Check target's existing tuple against UPDATE-applicable USING
-		 * security barrier quals (if any), enforced here as RLS checks/WCOs.
-		 *
-		 * The rewriter creates UPDATE RLS checks/WCOs for UPDATE security
-		 * quals, and stores them as WCOs of "kind" WCO_RLS_CONFLICT_CHECK.
-		 * Since SELECT permission on the target table is always required for
-		 * INSERT ... ON CONFLICT DO UPDATE, the rewriter also adds SELECT RLS
-		 * checks/WCOs for SELECT security quals, using WCOs of the same kind,
-		 * and this check enforces them too.
-		 *
-		 * The rewriter will also have associated UPDATE-applicable straight
-		 * RLS checks/WCOs for the benefit of the ExecUpdate() call that
-		 * follows.  INSERTs and UPDATEs naturally have mutually exclusive WCO
-		 * kinds, so there is no danger of spurious over-enforcement in the
-		 * INSERT or UPDATE path.
-		 */
-		ExecWithCheckOptions(WCO_RLS_CONFLICT_CHECK, resultRelInfo,
-							 existing,
-							 mtstate->ps.state);
 	}
 
 	/* Project the new tuple version */
@@ -3343,6 +3098,34 @@ ExecOnConflictSelect(ModifyTableContext *context,
 	 */
 	ExecCheckTupleVisible(context->estate, relation, existing);
 
+	if (resultRelInfo->ri_WithCheckOptions != NIL)
+	{
+		/*
+		 * Check target's existing tuple against the security quals that
+		 * determine whether the user is allowed to see it.  This must happen
+		 * before the ON CONFLICT WHERE clause is evaluated below; see
+		 * comments in ExecOnConflictUpdate().
+		 *
+		 * The rewriter creates WCOs from the USING quals of SELECT policies,
+		 * and stores them as WCOs of "kind" WCO_RLS_CONFLICT_CHECK.  If FOR
+		 * UPDATE/SHARE was specified, UPDATE permissions are required on the
+		 * target table, and the rewriter also adds WCOs built from the USING
+		 * quals of UPDATE policies, using WCOs of the same kind, and this
+		 * check enforces them too.
+		 *
+		 * The WCOs of "kind" WCO_VIEW_CONFLICT_CHECK, from the quals of any
+		 * auto-updatable view the target relation was reached through, come
+		 * after those, innermost view first, for the reasons given in
+		 * ExecOnConflictUpdate().
+		 */
+		ExecWithCheckOptions(WCO_RLS_CONFLICT_CHECK, resultRelInfo,
+							 existing,
+							 mtstate->ps.state);
+		ExecWithCheckOptions(WCO_VIEW_CONFLICT_CHECK, resultRelInfo,
+							 existing,
+							 mtstate->ps.state);
+	}
+
 	/*
 	 * Make tuple and any needed join variables available to ExecQual.  The
 	 * EXCLUDED tuple is installed in ecxt_innertuple, while the target's
@@ -3358,24 +3141,6 @@ ExecOnConflictSelect(ModifyTableContext *context,
 		ExecClearTuple(existing);	/* see return below */
 		InstrCountFiltered1(&mtstate->ps, 1);
 		return true;			/* done with the tuple */
-	}
-
-	if (resultRelInfo->ri_WithCheckOptions != NIL)
-	{
-		/*
-		 * Check target's existing tuple against SELECT-applicable USING
-		 * security barrier quals (if any), enforced here as RLS checks/WCOs.
-		 *
-		 * The rewriter creates WCOs from the USING quals of SELECT policies,
-		 * and stores them as WCOs of "kind" WCO_RLS_CONFLICT_CHECK.  If FOR
-		 * UPDATE/SHARE was specified, UPDATE permissions are required on the
-		 * target table, and the rewriter also adds WCOs built from the USING
-		 * quals of UPDATE policies, using WCOs of the same kind, and this
-		 * check enforces them too.
-		 */
-		ExecWithCheckOptions(WCO_RLS_CONFLICT_CHECK, resultRelInfo,
-							 existing,
-							 mtstate->ps.state);
 	}
 
 	/* RETURNING is required for DO SELECT */
@@ -3519,10 +3284,11 @@ ExecMerge(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
  * Otherwise, we execute the qualifying action and return its RETURNING
  * result, if any, or NULL.
  *
- * On entry, "*matched" is assumed to be true.  If a concurrent update or
- * delete is detected that causes the join quals to no longer pass, we set it
- * to false, indicating that the caller should process any NOT MATCHED [BY
- * TARGET] actions.
+ * On entry, "*matched" is assumed to be true.  If the join quals originally
+ * passed (MATCHED case) and a concurrent update or delete is detected that
+ * causes the join quals to no longer pass, we set "*matched" to false,
+ * indicating that the caller should process any NOT MATCHED [BY TARGET]
+ * actions.
  *
  * After a concurrent update, we restart from the first action to look for a
  * new qualifying action to execute. If the join quals originally passed, and
@@ -3543,6 +3309,7 @@ ExecMergeMatched(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 	List	   *actionStates;
 	TupleTableSlot *newslot = NULL;
 	TupleTableSlot *rslot = NULL;
+	TupleTableSlot *origPlanSlot = context->planSlot;
 	EState	   *estate = context->estate;
 	ExprContext *econtext = mtstate->ps.ps_ExprContext;
 	bool		isNull;
@@ -3567,7 +3334,7 @@ ExecMergeMatched(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 	 * or NOT MATCHED BY SOURCE tuple and UPDATE/DELETE actions.
 	 */
 	econtext->ecxt_scantuple = resultRelInfo->ri_oldTupleSlot;
-	econtext->ecxt_innertuple = context->planSlot;
+	econtext->ecxt_innertuple = origPlanSlot;
 	econtext->ecxt_outertuple = NULL;
 
 	/*
@@ -3819,10 +3586,16 @@ lmerge_matched:
 							 errmsg("could not serialize access due to concurrent delete")));
 
 				/*
-				 * If the tuple was already deleted, set matched to false to
-				 * let caller handle it under NOT MATCHED [BY TARGET] clauses.
+				 * The target tuple was concurrently deleted by some other
+				 * transaction.  If this was a MATCHED action, the source row
+				 * still exists, so set *matched to false, to let the caller
+				 * handle it using any NOT MATCHED [BY TARGET] actions.
+				 * Otherwise, for a NOT MATCHED BY SOURCE action, neither the
+				 * source row nor the target row now exists, so there is no
+				 * further action to execute.
 				 */
-				*matched = false;
+				if (relaction->mas_action->matchKind == MERGE_WHEN_MATCHED)
+					*matched = false;
 				goto out;
 
 			case TM_Updated:
@@ -3946,6 +3719,26 @@ lmerge_matched:
 									actionStates = mergeActions[MERGE_WHEN_NOT_MATCHED_BY_SOURCE];
 
 									/*
+									 * Since we have transitioned from MATCHED
+									 * to NOT MATCHED BY SOURCE, we need
+									 * all-NULL source values for RETURNING.
+									 * We can't simply use epqslot, because in
+									 * the case of a full join, it might
+									 * contain the NOT MATCHED BY TARGET
+									 * tuple, with non-NULL source values.
+									 * Instead, build a new all-NULL plan slot
+									 * to replace context->planSlot while we
+									 * execute the NOT MATCHED BY SOURCE
+									 * action.  We don't bother setting "junk"
+									 * attributes, since they aren't needed.
+									 */
+									context->planSlot =
+										MakeSingleTupleTableSlot(context->planSlot->tts_tupleDescriptor,
+																 &TTSOpsVirtual);
+									ExecStoreAllNullTuple(context->planSlot);
+									econtext->ecxt_innertuple = context->planSlot;
+
+									/*
 									 * If we have both NOT MATCHED BY SOURCE
 									 * and NOT MATCHED BY TARGET actions (a
 									 * full join between the source and target
@@ -3975,10 +3768,18 @@ lmerge_matched:
 						case TM_Deleted:
 
 							/*
-							 * tuple already deleted; tell caller to run NOT
-							 * MATCHED [BY TARGET] actions
+							 * The target tuple was concurrently deleted by
+							 * some other transaction.  If this was a MATCHED
+							 * action, the source row still exists, so set
+							 * *matched to false, to let the caller handle it
+							 * using any NOT MATCHED [BY TARGET] actions.
+							 * Otherwise, for a NOT MATCHED BY SOURCE action,
+							 * neither the source row nor the target row now
+							 * exists, so there is no further action to
+							 * execute.
 							 */
-							*matched = false;
+							if (was_matched)
+								*matched = false;
 							goto out;
 
 						case TM_SelfModified:
@@ -4068,6 +3869,15 @@ lmerge_matched:
 	 * Successfully executed an action or no qualifying action was found.
 	 */
 out:
+	if (context->planSlot != origPlanSlot)
+	{
+		econtext->ecxt_innertuple = NULL;
+		if (resultRelInfo->ri_projectReturning != NULL)
+			resultRelInfo->ri_projectReturning->pi_exprContext->ecxt_outertuple = NULL;
+		ExecDropSingleTupleTableSlot(context->planSlot);
+		context->planSlot = origPlanSlot;
+	}
+
 	if (ItemPointerIsValid(&lockedtid))
 		UnlockTuple(resultRelInfo->ri_RelationDesc, &lockedtid,
 					InplaceUpdateTupleLock);
@@ -4335,7 +4145,11 @@ ExecInitMerge(ModifyTableState *mtstate, EState *estate)
 	 * Note that the planner does not build a withCheckOptionList or
 	 * returningList for the root relation, but as in ExecInitPartitionInfo,
 	 * we can use the first resultRelInfo entry as a reference to calculate
-	 * the attno's for the root table.
+	 * the attno's for the root table.  Since the resultRelInfo entry is an
+	 * inheritance child, not a partition, it may have columns that are not
+	 * present in the root relation.  We can safely ignore such columns when
+	 * building the attribute map, since they cannot be referenced by a query
+	 * that targets the root relation.
 	 */
 	if (rootRelInfo != mtstate->resultRelInfo &&
 		rootRelInfo->ri_RelationDesc->rd_rel->relkind != RELKIND_PARTITIONED_TABLE &&
@@ -4369,7 +4183,8 @@ ExecInitMerge(ModifyTableState *mtstate, EState *estate)
 				part_attmap =
 					build_attrmap_by_name(RelationGetDescr(rootRelation),
 										  RelationGetDescr(firstResultRel),
-										  false);
+										  true);	/* ignore extra child
+													 * columns */
 
 				wcoList = (List *)
 					map_variable_attnos((Node *) wcoList,
@@ -4413,7 +4228,8 @@ ExecInitMerge(ModifyTableState *mtstate, EState *estate)
 					part_attmap =
 						build_attrmap_by_name(RelationGetDescr(rootRelation),
 											  RelationGetDescr(firstResultRel),
-											  false);
+											  true);	/* ignore extra child
+														 * columns */
 
 				returningList = (List *)
 					map_variable_attnos((Node *) returningList,
@@ -4577,7 +4393,8 @@ ExecPrepareTupleRouting(ModifyTableState *mtstate,
 						PartitionTupleRouting *proute,
 						ResultRelInfo *targetRelInfo,
 						TupleTableSlot *slot,
-						ResultRelInfo **partRelInfo)
+						ResultRelInfo **partRelInfo,
+						TupleTableSlot **tcs_original_insert_tuple)
 {
 	ResultRelInfo *partrel;
 	TupleConversionMap *map;
@@ -4605,7 +4422,7 @@ ExecPrepareTupleRouting(ModifyTableState *mtstate,
 		has_before_insert_row_trig = (partrel->ri_TrigDesc &&
 									  partrel->ri_TrigDesc->trig_insert_before_row);
 
-		mtstate->mt_transition_capture->tcs_original_insert_tuple =
+		*tcs_original_insert_tuple =
 			!has_before_insert_row_trig ? slot : NULL;
 	}
 
@@ -4793,16 +4610,6 @@ ExecModifyTable(PlanState *pstate)
 				resultRelInfo = ExecLookupResultRelByOid(node, resultoid,
 														 false, true);
 		}
-
-		/*
-		 * If we don't have a ForPortionOfState yet, we must be a partition or
-		 * inheritance child being hit for the first time. Make a copy from
-		 * the root, with our own TupleTableSlot. We do this lazily so that we
-		 * don't pay the price of unused partitions.
-		 */
-		if (((ModifyTable *) context.mtstate->ps.plan)->forPortionOf &&
-			!resultRelInfo->ri_forPortionOf)
-			ExecInitForPortionOf(context.mtstate, estate, resultRelInfo);
 
 		/*
 		 * If resultRelInfo->ri_usesFdwDirectModify is true, all we need to do
@@ -5160,9 +4967,7 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 	 * partitioned table, ExecInitPartitionInfo() needs a ResultRelInfo struct
 	 * as a reference for building the ResultRelInfo of the target partition.
 	 * In either case, it doesn't matter which result relation is kept, so we
-	 * just keep the first one, if all others have been pruned.  See also,
-	 * ExecDoInitialPruning(), which ensures that this first result relation
-	 * has been locked.
+	 * just keep the first one, if all others have been pruned.
 	 */
 	i = 0;
 	foreach(l, node->resultRelations)
@@ -5341,7 +5146,7 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 		 * Verify result relation is a valid target for the current operation
 		 */
 		CheckValidResultRel(resultRelInfo, operation, node->onConflictAction,
-							mergeActions, node);
+							mergeActions);
 
 		resultRelInfo++;
 		i++;
@@ -5611,114 +5416,6 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 	}
 
 	/*
-	 * If needed, initialize the target range for FOR PORTION OF.
-	 */
-	if (node->forPortionOf)
-	{
-		ResultRelInfo *rootRelInfo;
-		TupleDesc	tupDesc;
-		ForPortionOfExpr *forPortionOf;
-		Datum		targetRange;
-		ForPortionOfState *fpoState;
-
-		rootRelInfo = mtstate->resultRelInfo;
-		if (rootRelInfo->ri_RootResultRelInfo)
-			rootRelInfo = rootRelInfo->ri_RootResultRelInfo;
-
-		tupDesc = rootRelInfo->ri_RelationDesc->rd_att;
-		forPortionOf = (ForPortionOfExpr *) node->forPortionOf;
-
-		/* Eval the FOR PORTION OF target */
-		if (!(eflags & EXEC_FLAG_EXPLAIN_ONLY))
-		{
-			bool		isNull;
-			ExprContext *econtext;
-			ExprState  *exprState;
-
-			if (mtstate->ps.ps_ExprContext == NULL)
-				ExecAssignExprContext(estate, &mtstate->ps);
-			econtext = mtstate->ps.ps_ExprContext;
-
-			exprState = ExecPrepareExpr((Expr *) forPortionOf->targetRange, estate);
-			targetRange = ExecEvalExpr(exprState, econtext, &isNull);
-
-			/*
-			 * FOR PORTION OF ... FROM ... TO should never give us a NULL
-			 * target, but FOR PORTION OF (...) could.
-			 */
-			if (isNull)
-				ereport(ERROR,
-						(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-						 errmsg("FOR PORTION OF target must not be null"),
-						 executor_errposition(estate, forPortionOf->targetLocation)));
-		}
-		else
-			targetRange = (Datum) 0;
-
-		/* Create state for FOR PORTION OF operation */
-
-		fpoState = makeNode(ForPortionOfState);
-		fpoState->fp_rangeType = forPortionOf->rangeType;
-		fpoState->fp_rangeAttno = forPortionOf->rangeVar->varattno;
-		fpoState->fp_targetRange = targetRange;
-
-		/* Initialize slot for the existing tuple */
-
-		fpoState->fp_Existing =
-			table_slot_create(rootRelInfo->ri_RelationDesc,
-							  &mtstate->ps.state->es_tupleTable);
-
-		/* Create the tuple slot for INSERTing the temporal leftovers */
-
-		fpoState->fp_Leftover =
-			ExecInitExtraTupleSlot(mtstate->ps.state, tupDesc, &TTSOpsVirtual);
-
-		rootRelInfo->ri_forPortionOf = fpoState;
-
-		/*
-		 * Make sure the root relation has the FOR PORTION OF clause too. Each
-		 * partition needs its own TupleTableSlot, since they can have
-		 * different descriptors, so they'll use the root fpoState to
-		 * initialize one if necessary.
-		 */
-		if (node->rootRelation > 0)
-			mtstate->rootResultRelInfo->ri_forPortionOf = fpoState;
-
-		if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE &&
-			mtstate->mt_partition_tuple_routing == NULL)
-		{
-			/*
-			 * We will need tuple routing to insert temporal leftovers. Since
-			 * we are initializing things before ExecCrossPartitionUpdate
-			 * runs, we must do everything it needs as well.
-			 */
-			Relation	rootRel = mtstate->rootResultRelInfo->ri_RelationDesc;
-			MemoryContext oldcxt;
-
-			/* Things built here have to last for the query duration. */
-			oldcxt = MemoryContextSwitchTo(estate->es_query_cxt);
-
-			mtstate->mt_partition_tuple_routing =
-				ExecSetupPartitionTupleRouting(estate, rootRel);
-
-			/*
-			 * Before a partition's tuple can be re-routed, it must first be
-			 * converted to the root's format, so we'll need a slot for
-			 * storing such tuples.
-			 */
-			Assert(mtstate->mt_root_tuple_slot == NULL);
-			mtstate->mt_root_tuple_slot = table_slot_create(rootRel, NULL);
-
-			MemoryContextSwitchTo(oldcxt);
-		}
-
-		/*
-		 * Don't free the ExprContext here because the result must last for
-		 * the whole query.
-		 */
-	}
-
-	/*
 	 * If we have any secondary relations in an UPDATE or DELETE, they need to
 	 * be treated like non-locked relations in SELECT FOR UPDATE, i.e., the
 	 * EvalPlanQual mechanism needs to be told about them.  This also goes for
@@ -5910,76 +5607,4 @@ ExecReScanModifyTable(ModifyTableState *node)
 	 * semantics of that would be a bit debatable anyway.
 	 */
 	elog(ERROR, "ExecReScanModifyTable is not implemented");
-}
-
-/* ----------------------------------------------------------------
- *		ExecInitForPortionOf
- *
- *		Initializes resultRelInfo->ri_forPortionOf for child tables.
- *
- *		Partitions share the root leftover slot, since they must insert via
- *		the root relation to get tuple routing. Plain inheritance children
- *		must keep their own leftover slot and insert back into the child, or
- *		else child-only column values and physical placement would be lost.
- * ----------------------------------------------------------------
- */
-static void
-ExecInitForPortionOf(ModifyTableState *mtstate, EState *estate,
-					 ResultRelInfo *resultRelInfo)
-{
-	MemoryContext oldcxt;
-	ForPortionOfState *leafState;
-	ResultRelInfo *rootRelInfo = mtstate->rootResultRelInfo;
-	ForPortionOfState *fpoState;
-	TupleConversionMap *map;
-
-	if (!rootRelInfo)
-		elog(ERROR, "no root relation but ri_forPortionOf is uninitialized");
-
-	fpoState = rootRelInfo->ri_forPortionOf;
-	Assert(fpoState);
-
-	/* Things built here have to last for the query duration. */
-	oldcxt = MemoryContextSwitchTo(estate->es_query_cxt);
-
-	leafState = makeNode(ForPortionOfState);
-
-	leafState->fp_rangeType = fpoState->fp_rangeType;
-	leafState->fp_targetRange = fpoState->fp_targetRange;
-	map = ExecGetChildToRootMap(resultRelInfo);
-
-	/*
-	 * fp_rangeAttno must match the tuple layout used for reading the old
-	 * range value. The query uses the target relation's attno, so translate
-	 * it to the child attno when the child has a different column layout.
-	 */
-	if (map)
-		leafState->fp_rangeAttno = map->attrMap->attnums[fpoState->fp_rangeAttno - 1];
-	else
-		leafState->fp_rangeAttno = fpoState->fp_rangeAttno;
-
-	/*
-	 * For partitioned tables we must read the leftovers using the child
-	 * table's tuple descriptor, but then insert them into the root table
-	 * (using its tuple descriptor) so we get tuple routing.
-	 *
-	 * For traditional table inheritance, we read and insert directly into
-	 * this resultRelInfo; no tuple routing via the parent is required.
-	 */
-	if (rootRelInfo->ri_RelationDesc->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
-		leafState->fp_Leftover = fpoState->fp_Leftover;
-	else
-		leafState->fp_Leftover =
-			ExecInitExtraTupleSlot(mtstate->ps.state,
-								   RelationGetDescr(resultRelInfo->ri_RelationDesc),
-								   &TTSOpsVirtual);
-
-	/* Each child relation needs a slot matching its tuple descriptor. */
-	leafState->fp_Existing =
-		table_slot_create(resultRelInfo->ri_RelationDesc,
-						  &mtstate->ps.state->es_tupleTable);
-
-	resultRelInfo->ri_forPortionOf = leafState;
-
-	MemoryContextSwitchTo(oldcxt);
 }

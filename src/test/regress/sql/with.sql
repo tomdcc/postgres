@@ -715,6 +715,37 @@ with recursive search_graph(f, t, label) as (
   cycle f, t set is_cycle using path
 select * from search_graph;
 
+-- resjunk columns in the recursive term (from window functions or GROUP BY)
+with recursive t(x) as (
+	select 1
+	union all
+	select max(x) over (order by x) from t
+) cycle x set m using p
+select * from t;
+
+with recursive t(x) as (
+	select 1
+	union all
+	select max(x) over (order by x) + 1 from t where x < 3
+) search depth first by x set o
+select * from t;
+
+with recursive t(x) as (
+	select 1
+	union all
+	select x + 1 from t where x < 3 group by x
+) search breadth first by x set o
+  cycle x set m using p
+select * from t;
+
+-- DISTINCT in the recursive term
+with recursive t(x) as (
+	select 1
+	union all
+	select distinct x from t
+) cycle x set m using p
+select * from t;
+
 -- various syntax errors
 with recursive search_graph(f, t, label) as (
 	select * from graph g
@@ -1800,3 +1831,16 @@ EXPLAIN (COSTS OFF)
 WITH cte AS (SELECT DISTINCT two, thousand FROM tenk1)
 SELECT * FROM cte t1, cte t2
 WHERE t1.two = 0 AND t2.two = 0 AND t1.thousand = t2.thousand;
+
+--
+-- Unreserved keywords as CTE names
+--
+-- The scanner converts WITH to a lookahead token when the next token is TIME,
+-- ORDINALITY or NO, so check that each is still usable as a CTE name.
+--
+WITH time AS (SELECT 1 AS x) SELECT * FROM time;
+WITH ordinality AS (SELECT 2 AS x) SELECT * FROM ordinality;
+WITH no AS (SELECT 3 AS x) SELECT * FROM no;
+WITH RECURSIVE no (x) AS (
+  SELECT 1 UNION ALL SELECT x + 1 FROM no WHERE x < 3
+) SELECT * FROM no;

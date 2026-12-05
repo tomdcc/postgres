@@ -255,16 +255,15 @@ PostgreSQL documentation
        <para>
         When set to <literal>fsync</literal>, which is the default,
         <command>pg_combinebackup</command> will recursively open and synchronize
-        all files in the backup directory.  When the plain format is used, the
-        search for files will follow symbolic links for the WAL directory and
-        each configured tablespace.
+        all files in the output directory.  The search for files will follow
+        symbolic links for the WAL directory and each configured tablespace.
        </para>
        <para>
         On Linux, <literal>syncfs</literal> may be used instead to ask the
         operating system to synchronize the whole file system that contains the
-        backup directory.  When the plain format is used,
-        <command>pg_combinebackup</command> will also synchronize the file systems
-        that contain the WAL files and each tablespace.  See
+        output directory.  <command>pg_combinebackup</command> will also
+        synchronize the file systems that contain the WAL files and each
+        tablespace.  See
         <xref linkend="guc-recovery-init-sync-method"/> for information about
         the caveats to be aware of when using <literal>syncfs</literal>.
        </para>
@@ -306,29 +305,24 @@ PostgreSQL documentation
 
   <para>
    <literal>pg_combinebackup</literal> does not recompute page checksums when
-   writing the output directory. Therefore, if any of the backups used for
-   reconstruction were taken with checksums disabled, but the final backup was
-   taken with checksums enabled, the resulting directory may contain pages
-   with invalid checksums.
+   writing the output directory.  It therefore refuses a chain in which some
+   of the backups used for reconstruction were taken with checksums disabled
+   but the final backup was taken with checksums enabled: the resulting
+   directory would contain pages with invalid checksums, and the cluster
+   would fail checksum verification as soon as it reads them.  Take a new
+   full backup after enabling data checksums with
+   <xref linkend="app-pgchecksums"/>.
   </para>
 
   <para>
-   To avoid this problem, taking a new full backup after changing the checksum
-   state of the cluster using <xref linkend="app-pgchecksums"/> is
-   recommended. Otherwise, you can disable and then optionally reenable
-   checksums on the directory produced by <literal>pg_combinebackup</literal>
-   in order to correct the problem.
+   The reverse case is accepted: when the final backup was taken with
+   checksums disabled, stale checksums copied from an earlier backup are
+   never verified.
   </para>
  </refsect1>
 
  <refsect1>
   <title>Environment</title>
-
-  <para>
-   This utility, like most other <productname>PostgreSQL</productname> utilities,
-   uses the environment variables supported by <application>libpq</application>
-   (see <xref linkend="libpq-envars"/>).
-  </para>
 
   <para>
    The environment variable <envar>PG_COLOR</envar> specifies whether to use

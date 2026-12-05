@@ -99,7 +99,7 @@ static JsonBehavior *transformJsonBehavior(ParseState *pstate, JsonExpr *jsexpr,
 										   JsonBehavior *behavior,
 										   JsonBehaviorType default_behavior,
 										   JsonReturning *returning);
-static Node *GetJsonBehaviorConst(JsonBehaviorType btype, int location);
+static Node *GetJsonBehaviorConst(JsonBehaviorType btype);
 static Node *make_row_comparison_op(ParseState *pstate, List *opname,
 									List *largs, List *rargs, int location);
 static Node *make_row_distinct_op(ParseState *pstate, List *opname,
@@ -585,9 +585,6 @@ transformColumnRef(ParseState *pstate, ColumnRef *cref)
 			break;
 		case EXPR_KIND_PARTITION_BOUND:
 			err = _("cannot use column reference in partition bound expression");
-			break;
-		case EXPR_KIND_FOR_PORTION:
-			err = _("cannot use column reference in FOR PORTION OF expression");
 			break;
 
 			/*
@@ -1874,9 +1871,6 @@ transformSubLink(ParseState *pstate, SubLink *sublink)
 		case EXPR_KIND_GENERATED_COLUMN:
 			err = _("cannot use subquery in column generation expression");
 			break;
-		case EXPR_KIND_FOR_PORTION:
-			err = _("cannot use subquery in FOR PORTION OF expression");
-			break;
 
 			/*
 			 * There is intentionally no default: case here, so that the
@@ -2687,25 +2681,20 @@ transformWholeRowRef(ParseState *pstate, ParseNamespaceItem *nsitem,
 	else
 	{
 		RowExpr    *rowexpr;
-		List	   *fields;
 
 		/*
-		 * We want only as many columns as are listed in p_names->colnames,
-		 * and we should use those names not whatever possibly-aliased names
-		 * are in the RTE.  We needn't worry about marking the RTE for SELECT
-		 * access, as the common columns are surely so marked already.
+		 * We want only the columns listed in p_names->colnames, and we should
+		 * use those names not whatever possibly-aliased names are in the RTE.
+		 * We needn't worry about marking the RTE for SELECT access, as the
+		 * common columns are surely so marked already.
 		 */
-		expandRTE(nsitem->p_rte, nsitem->p_rtindex, sublevels_up,
-				  nsitem->p_returning_type, location, false, NULL, &fields);
 		rowexpr = makeNode(RowExpr);
-		rowexpr->args = list_truncate(fields,
-									  list_length(nsitem->p_names->colnames));
+		rowexpr->args = expandNSItemVars(pstate, nsitem, sublevels_up,
+										 location, NULL);
 		rowexpr->row_typeid = RECORDOID;
 		rowexpr->row_format = COERCE_IMPLICIT_CAST;
 		rowexpr->colnames = copyObject(nsitem->p_names->colnames);
 		rowexpr->location = location;
-
-		/* XXX we ought to mark the row as possibly nullable */
 
 		return (Node *) rowexpr;
 	}
@@ -2832,9 +2821,7 @@ transformCollateClause(ParseState *pstate, CollateClause *c)
 /*
  * Transform a "row compare-op row" construct
  *
- * The inputs are lists of already-transformed expressions.
- * As with coerce_type, pstate may be NULL if no special unknown-Param
- * processing is wanted.
+ * The argument lists are lists of already-transformed expressions.
  *
  * The output may be a single OpExpr, an AND or OR combination of OpExprs,
  * or a RowCompareExpr.  In all cases it is guaranteed to return boolean.
@@ -3236,8 +3223,6 @@ ParseExprKindName(ParseExprKind exprKind)
 			return "GENERATED AS";
 		case EXPR_KIND_CYCLE_MARK:
 			return "CYCLE";
-		case EXPR_KIND_FOR_PORTION:
-			return "FOR PORTION OF";
 
 			/*
 			 * There is intentionally no default: case here, so that the
@@ -3702,7 +3687,10 @@ makeJsonConstructorExpr(ParseState *pstate, JsonConstructorType type,
 	 * Coerce to the RETURNING type and format, if needed.  We abuse
 	 * CaseTestExpr here as placeholder to pass the result of either
 	 * evaluating 'fexpr' or whatever is produced by ExecEvalJsonConstructor()
-	 * that is of type JSON or JSONB to the coercion function.
+	 * that is of type JSON or JSONB to the coercion function.  Note that for
+	 * JSON_SERIALIZE(), the argument is passed directly to the coercion
+	 * function, so we instead use the argument's type, which is either json
+	 * or jsonb by now.
 	 */
 	if (fexpr)
 	{
@@ -3718,8 +3706,11 @@ makeJsonConstructorExpr(ParseState *pstate, JsonConstructorType type,
 	{
 		CaseTestExpr *cte = makeNode(CaseTestExpr);
 
-		cte->typeId = returning->format->format_type == JS_FORMAT_JSONB ?
-			JSONBOID : JSONOID;
+		if (type == JSCTOR_JSON_SERIALIZE)
+			cte->typeId = exprType(linitial(args));
+		else
+			cte->typeId = returning->format->format_type == JS_FORMAT_JSONB ?
+				JSONBOID : JSONOID;
 		cte->typeMod = -1;
 		cte->collation = InvalidOid;
 
@@ -4905,7 +4896,7 @@ transformJsonBehavior(ParseState *pstate, JsonExpr *jsexpr,
 	}
 
 	if (expr == NULL && btype != JSON_BEHAVIOR_ERROR)
-		expr = GetJsonBehaviorConst(btype, location);
+		expr = GetJsonBehaviorConst(btype);
 
 	/*
 	 * Try to coerce the expression if needed.
@@ -4996,7 +4987,7 @@ transformJsonBehavior(ParseState *pstate, JsonExpr *jsexpr,
 							errmsg("cannot cast behavior expression of type %s to %s",
 								   format_type_be(exprType(expr)),
 								   format_type_be(returning->typid)),
-							parser_errposition(pstate, exprLocation(expr)));
+							parser_errposition(pstate, location));
 			}
 
 			expr = coerced_expr;
@@ -5018,7 +5009,7 @@ transformJsonBehavior(ParseState *pstate, JsonExpr *jsexpr,
  * JsonBehaviorType.
  */
 static Node *
-GetJsonBehaviorConst(JsonBehaviorType btype, int location)
+GetJsonBehaviorConst(JsonBehaviorType btype)
 {
 	Datum		val = (Datum) 0;
 	Oid			typid = JSONBOID;
@@ -5073,7 +5064,6 @@ GetJsonBehaviorConst(JsonBehaviorType btype, int location)
 	}
 
 	con = makeConst(typid, -1, InvalidOid, len, val, isnull, isbyval);
-	con->location = location;
 
 	return (Node *) con;
 }

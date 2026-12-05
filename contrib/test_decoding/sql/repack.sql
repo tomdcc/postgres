@@ -33,6 +33,29 @@ REPACK (CONCURRENTLY) rpk_missing;
 SELECT * FROM rpk_missing;
 DROP TABLE rpk_missing;
 
+-- Verify that REPACK (CONCURRENTLY) can rebuild an exclusion constraint index
+-- using parallel workers
+SET max_parallel_maintenance_workers = 2;
+CREATE TABLE rpk_excl (
+	id int PRIMARY KEY,
+	a int,
+	EXCLUDE USING btree (a WITH =)
+) WITH (parallel_workers = 2);
+INSERT INTO rpk_excl VALUES (1, 10), (2, 20);
+REPACK (CONCURRENTLY) rpk_excl;
+SELECT id, a FROM rpk_excl ORDER BY id;
+INSERT INTO rpk_excl VALUES (3, 10);
+DROP TABLE rpk_excl;
+RESET max_parallel_maintenance_workers;
+
+-- Verify handling of !indisready indexes
+CREATE TABLE repack_conc_invidx (i int PRIMARY KEY, j int);
+INSERT INTO repack_conc_invidx VALUES (1, 0), (2, 0);
+CREATE UNIQUE INDEX CONCURRENTLY repack_conc_invidx_uq ON repack_conc_invidx (j);
+CREATE INDEX CONCURRENTLY repack_conc_invalid_expr ON repack_conc_invidx ((1/j));
+REPACK repack_conc_invidx;
+REPACK (CONCURRENTLY) repack_conc_invidx;
+
 -- Error cases for concurrent mode
 
 -- Doesn't like partitioned tables

@@ -238,6 +238,25 @@ SELECT relname, relhasindex FROM pg_class
   ORDER BY relname;
 DROP TABLE vacparted_i;
 
+-- relhasindex must not be cleared while an index exists, even when none of
+-- the indexes can be vacuumed.  A CREATE INDEX CONCURRENTLY that fails early
+-- leaves an index that is not indisready, which VACUUM skips; the flag still
+-- has to reflect that the index is there.
+CREATE TABLE vac_hasindex (a int);
+INSERT INTO vac_hasindex VALUES (1), (1);
+CREATE UNIQUE INDEX CONCURRENTLY vac_hasindex_idx ON vac_hasindex (a);
+SELECT indisready FROM pg_index
+  WHERE indexrelid = 'vac_hasindex_idx'::regclass;
+VACUUM vac_hasindex;
+SELECT relhasindex FROM pg_class WHERE oid = 'vac_hasindex'::regclass;
+ANALYZE vac_hasindex;
+SELECT relhasindex FROM pg_class WHERE oid = 'vac_hasindex'::regclass;
+-- but it is still cleared once the index really is gone
+DROP INDEX vac_hasindex_idx;
+VACUUM vac_hasindex;
+SELECT relhasindex FROM pg_class WHERE oid = 'vac_hasindex'::regclass;
+DROP TABLE vac_hasindex;
+
 -- multiple tables specified
 VACUUM vaccluster, vactst;
 VACUUM vacparted, does_not_exist;
@@ -525,3 +544,46 @@ SELECT id, pg_column_toast_chunk_id(f1) IS NULL AS f1_chunk_null,
 SELECT pg_column_toast_chunk_id(f1) = :'id_2_chunk' AS same_chunk
   FROM vac_rewrite_toast WHERE id = 2;
 DROP TABLE vac_rewrite_toast;
+
+-- Test estimates when on-access VM setting lets VACUUM skip most pages.
+CREATE TEMP TABLE vac_reltuples_new AS
+  SELECT g AS a, repeat('x', 100) AS b FROM generate_series(1, 4000) g;
+SELECT count(*) FROM vac_reltuples_new;
+VACUUM vac_reltuples_new;
+SELECT reltuples = -1 AS reltuples_unknown
+  FROM pg_class WHERE oid = 'vac_reltuples_new'::regclass;
+ANALYZE vac_reltuples_new;
+SELECT reltuples = 4000 AS reltuples_updated
+  FROM pg_class WHERE oid = 'vac_reltuples_new'::regclass;
+
+-- Likewise for a relation that was empty when it was last vacuumed.
+TRUNCATE vac_reltuples_new;
+VACUUM vac_reltuples_new;
+INSERT INTO vac_reltuples_new
+  SELECT g, repeat('x', 100) FROM generate_series(1, 4000) g;
+SELECT count(*) FROM vac_reltuples_new;
+SELECT pg_stat_force_next_flush();
+VACUUM vac_reltuples_new;
+SELECT reltuples = -1 AS reltuples_unknown
+  FROM pg_class WHERE oid = 'vac_reltuples_new'::regclass;
+SELECT n_live_tup = 4000 AS n_live_tup_preserved
+  FROM pg_stat_all_tables WHERE relid = 'vac_reltuples_new'::regclass;
+
+-- Preserve a valid estimate when the only scanned tail pages were new.
+CREATE TEMP TABLE vac_reltuples_known AS
+  SELECT g AS a, repeat('x', 100) AS b FROM generate_series(1, 4000) g;
+ANALYZE vac_reltuples_known;
+SELECT count(*) FROM vac_reltuples_known;
+VACUUM vac_reltuples_known;
+SELECT reltuples = 4000 AS reltuples_preserved
+  FROM pg_class WHERE oid = 'vac_reltuples_known'::regclass;
+
+-- Scale a valid prior density when the relation has grown.
+INSERT INTO vac_reltuples_known
+  SELECT g, repeat('x', 100) FROM generate_series(4001, 8000) g;
+SELECT count(*) FROM vac_reltuples_known;
+VACUUM vac_reltuples_known;
+SELECT reltuples BETWEEN 7600 AND 8400 AS reltuples_ok
+  FROM pg_class WHERE oid = 'vac_reltuples_known'::regclass;
+
+DROP TABLE vac_reltuples_new, vac_reltuples_known;

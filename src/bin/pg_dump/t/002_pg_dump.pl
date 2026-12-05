@@ -1125,7 +1125,7 @@ my %tests = (
 		col1 int NOT NULL NO INHERIT,
 		col2 int);
 		CREATE TABLE dump_test.test_table_nonn_chld1 (
-		   CONSTRAINT nn NOT NULL col2 NO INHERIT)
+		   CONSTRAINT "n n" NOT NULL col2 NO INHERIT)
 		INHERITS (dump_test.test_table_nonn); ',
 		regexp => qr/^
 			\QCREATE TABLE dump_test.test_table_nonn (\E \n^\s+
@@ -1145,7 +1145,7 @@ my %tests = (
 	'CONSTRAINT NOT NULL / NO INHERIT (child1)' => {
 		regexp => qr/^
 			\QCREATE TABLE dump_test.test_table_nonn_chld1 (\E \n^\s+
-			\QCONSTRAINT nn NOT NULL col2 NO INHERIT\E
+			\QCONSTRAINT "n n" NOT NULL col2 NO INHERIT\E
 			/xm,
 		like => {
 			%full_runs, %dump_test_schema_runs, section_pre_data => 1,
@@ -2043,6 +2043,29 @@ my %tests = (
 		},
 	},
 
+	'COPY test_table_identity_dropped' => {
+		create_order => 54,
+		create_sql =>
+		  'INSERT INTO dump_test.test_table_identity_dropped (col2) VALUES (\'test\');',
+		regexp => qr/^
+			\QCOPY dump_test.test_table_identity_dropped (col2) FROM stdin;\E
+			\ntest\n\\\.\n
+			/xm,
+		like => {
+			%full_runs,
+			%dump_test_schema_runs,
+			data_only => 1,
+			no_schema => 1,
+			section_data => 1,
+		},
+		unlike => {
+			binary_upgrade => 1,
+			exclude_dump_test_schema => 1,
+			schema_only => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
 	'INSERT INTO test_table' => {
 		regexp => qr/^
 			(?:INSERT\ INTO\ dump_test\.test_table\ \(col1,\ col2,\ col3,\ col4\)\ VALUES\ \(\d,\ NULL,\ NULL,\ NULL\);\n){9}
@@ -2098,6 +2121,28 @@ my %tests = (
 		regexp =>
 		  qr/^\QINSERT INTO dump_test.test_table_identity (col1, col2) OVERRIDING SYSTEM VALUE VALUES (1, 'test');\E/m,
 		like => { column_inserts => 1, },
+	},
+
+	'INSERT INTO test_table_identity_dropped' => {
+		regexp =>
+		  qr/^\QINSERT INTO dump_test.test_table_identity_dropped (col2) VALUES ('test');\E/m,
+		like => { column_inserts => 1, },
+	},
+
+	'INSERT INTO test_table_identity_dropped (no column list)' => {
+		regexp =>
+		  qr/^\QINSERT INTO dump_test.test_table_identity_dropped VALUES ('test');\E/m,
+		like => { inserts => 1, },
+	},
+
+	'OVERRIDING SYSTEM VALUE for dropped identity column' => {
+		regexp => qr/^
+			\QINSERT INTO dump_test.test_table_identity_dropped\E
+			.*\QOVERRIDING SYSTEM VALUE\E
+			/xm,
+
+		# the table has no identity column anymore, so this must never appear
+		like => {},
 	},
 
 	'CREATE ROLE regress_dump_test_role' => {
@@ -2557,6 +2602,80 @@ my %tests = (
 			\n.*^
 			\QALTER TYPE dump_test.planets ADD VALUE 'mars';\E
 			\n/xms,
+		like => { binary_upgrade => 1, },
+	},
+
+	'CREATE TYPE dump_test.rowtype_type' => {
+		create_order => 38,
+		create_sql => '
+		    CREATE TYPE dump_test.rowtype_type AS (a int, b_dropme int);
+			ALTER TYPE dump_test.rowtype_type DROP ATTRIBUTE b_dropme;
+			ALTER TYPE dump_test.rowtype_type ADD ATTRIBUTE c int;',
+		regexp => qr/^\QCREATE TYPE dump_test.rowtype_type AS (\E/m,
+		like =>
+		  { %full_runs, %dump_test_schema_runs, section_pre_data => 1, },
+		unlike => {
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	'CREATE TABLE dump_test.rowtype_table' => {
+		create_order => 38,
+		create_sql => '
+		    CREATE TABLE dump_test.rowtype_table(a int, b_dropme int);
+			ALTER TABLE dump_test.rowtype_table DROP COLUMN b_dropme;
+			ALTER TABLE dump_test.rowtype_table ADD COLUMN c int;',
+		regexp => qr/^\QCREATE TABLE dump_test.rowtype_table (\E/m,
+		like =>
+		  { %full_runs, %dump_test_schema_runs, section_pre_data => 1, },
+		unlike => {
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	# Iff in binary upgrade mode, dropped attributes & columns must be included
+	# in the CREATE TABLE/TYPE.
+	'dropped attribute, binary upgrade only' => {
+		regexp => qr/^
+		    \QCREATE TYPE dump_test.rowtype_type AS (\E
+			[^;]*
+			\"\.+pg\.dropped\.\d\.+\"\Q INTEGER \/* dummy *\/,\E
+			[^;]*
+			/xms,
+		like => { binary_upgrade => 1, },
+	},
+	'dropped column, binary upgrade only' => {
+		regexp => qr/^
+		    \QCREATE TABLE dump_test.rowtype_table (\E
+			[^;]*
+			\"\.+pg\.dropped\.\d\.+\"\Q INTEGER \/* dummy *\/,\E
+			[^;]*
+			/xms,
+		like => { binary_upgrade => 1, },
+	},
+
+	# Attribute and column versions are supplied ahead of the CREATE that
+	# consumes them iff in binary-upgrade mode.
+	'attribute version, binary upgrade only' => {
+		regexp => qr/^
+			\QSELECT pg_catalog.binary_upgrade_set_next_heap_pg_class_oid(\E [^;]* \Q);\E
+			(?:(?!^CREATE\b).)*?
+			\QSELECT pg_catalog.binary_upgrade_set_next_attribute_versions(\E [^;]* \Q);\E
+			(?:(?!^CREATE\b).)*?
+			^CREATE\sTYPE\sdump_test\.rowtype_type
+			/xms,
+		like => { binary_upgrade => 1, },
+	},
+	'column version, binary upgrade only' => {
+		regexp => qr/^
+			\QSELECT pg_catalog.binary_upgrade_set_next_attribute_versions(\E [^;]* \Q);\E
+			(?:(?!^CREATE\b).)*?
+			\QSELECT pg_catalog.binary_upgrade_set_next_heap_pg_class_oid(\E [^;]* \Q);\E
+			(?:(?!^CREATE\b).)*?
+			^CREATE\sTABLE\sdump_test\.rowtype_table
+			/xms,
 		like => { binary_upgrade => 1, },
 	},
 
@@ -3305,9 +3424,9 @@ my %tests = (
 		create_order => 50,
 		create_sql => 'CREATE SUBSCRIPTION sub3
 						 CONNECTION \'dbname=doesnotexist\' PUBLICATION pub1
-						 WITH (connect = false, origin = any, streaming = on);',
+						 WITH (connect = false, origin = any, streaming = on, conflict_log_destination = table);',
 		regexp => qr/^
-			\QCREATE SUBSCRIPTION sub3 CONNECTION 'dbname=doesnotexist' PUBLICATION pub1 WITH (connect = false, slot_name = 'sub3', streaming = on);\E
+			\QCREATE SUBSCRIPTION sub3 CONNECTION 'dbname=doesnotexist' PUBLICATION pub1 WITH (connect = false, slot_name = 'sub3', streaming = on, conflict_log_destination = table);\E
 			/xm,
 		like => { %full_runs, section_post_data => 1, },
 		unlike => {
@@ -3316,6 +3435,37 @@ my %tests = (
 		},
 	},
 
+	# In binary-upgrade mode, the subscription OID is preserved and the
+	# conflict log table is dumped, to be reused by the CREATE SUBSCRIPTION
+	# above.  The conflict log table is dumped before its subscription, and its
+	# name is derived from the subscription OID, so require that the table is
+	# the one named after the OID set for sub3, not the one of another
+	# subscription.
+	'binary upgrade: pg_subscription OID and conflict log table of sub3' => {
+		regexp => qr/^
+			\QCREATE TABLE pg_conflict.pg_conflict_log_\E(\d+)\Q (\E
+			.*?
+			^\Q-- For binary upgrade, must preserve pg_subscription.oid\E\n
+			\QSELECT pg_catalog.binary_upgrade_set_next_pg_subscription_oid('\E\1\Q'::pg_catalog.oid);\E\n+
+			\QCREATE SUBSCRIPTION sub3 \E
+			/xms,
+		like => { binary_upgrade => 1, },
+	},
+
+	'CREATE SUBSCRIPTION sub4' => {
+		create_order => 50,
+		create_sql => 'CREATE SUBSCRIPTION sub4
+						 CONNECTION \'dbname=doesnotexist\' PUBLICATION pub1
+						 WITH (connect = false, conflict_log_destination = all);',
+		regexp => qr/^
+			\QCREATE SUBSCRIPTION sub4 CONNECTION 'dbname=doesnotexist' PUBLICATION pub1 WITH (connect = false, slot_name = 'sub4', streaming = parallel, conflict_log_destination = all);\E
+			/xm,
+		like => { %full_runs, section_post_data => 1, },
+		unlike => {
+			no_subscriptions => 1,
+			no_subscriptions_restore => 1,
+		},
+	},
 
 	# Regardless of whether the table or schema is excluded, publications must
 	# still be dumped, as excluded objects do not apply to publications. We
@@ -3869,6 +4019,28 @@ my %tests = (
 		},
 	},
 
+	'CREATE TABLE test_table_identity_dropped' => {
+		create_order => 3,
+		create_sql => 'CREATE TABLE dump_test.test_table_identity_dropped (
+						   col1 int generated always as identity,
+						   col2 text
+					   );
+					   ALTER TABLE dump_test.test_table_identity_dropped
+						   DROP COLUMN col1;',
+		regexp => qr/^
+			\QCREATE TABLE dump_test.test_table_identity_dropped (\E\n
+			\s+\Qcol2 text\E\n
+			\);
+			/xm,
+		like =>
+		  { %full_runs, %dump_test_schema_runs, section_pre_data => 1, },
+		unlike => {
+			binary_upgrade => 1,
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
 	'CREATE TABLE test_table_generated' => {
 		create_order => 3,
 		create_sql => 'CREATE TABLE dump_test.test_table_generated (
@@ -3955,6 +4127,31 @@ my %tests = (
 		regexp => qr/^
 			\QALTER INDEX dump_test.index_with_stats ALTER COLUMN 1 SET STATISTICS 400;\E\n
 			\QALTER INDEX dump_test.index_with_stats ALTER COLUMN 3 SET STATISTICS 500;\E\n
+			/xms,
+		like =>
+		  { %full_runs, %dump_test_schema_runs, section_post_data => 1, },
+		unlike => {
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	'CREATE TABLE table_with_constraint_stats' => {
+		create_order => 98,
+		create_sql => 'CREATE TABLE dump_test.table_constraint_stats (
+						   col1 int,
+						   col2 int);
+						 ALTER TABLE dump_test.table_constraint_stats
+						   ADD CONSTRAINT ex_with_stats
+						   EXCLUDE USING btree ((col1 + 1) WITH =,
+							 col1 WITH =, (col2 + 1) WITH =);
+						 ALTER INDEX dump_test.ex_with_stats
+						   ALTER COLUMN 1 SET STATISTICS 100;
+						 ALTER INDEX dump_test.ex_with_stats
+						   ALTER COLUMN 3 SET STATISTICS 200;',
+		regexp => qr/^
+			\QALTER INDEX dump_test.ex_with_stats ALTER COLUMN 1 SET STATISTICS 100;\E\n
+			\QALTER INDEX dump_test.ex_with_stats ALTER COLUMN 3 SET STATISTICS 200;\E\n
 			/xms,
 		like =>
 		  { %full_runs, %dump_test_schema_runs, section_post_data => 1, },
@@ -4084,6 +4281,84 @@ my %tests = (
 			%dump_test_schema_runs,
 			only_dump_test_table => 1,
 			section_pre_data => 1,
+		},
+		unlike => {
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	# An index created WITH NO DATA is dumped unpopulated, in every mode: a
+	# dump reproduces what it found, and building it on restore would perform
+	# the index build that was deliberately deferred.
+	'CREATE INDEX ... WITH NO DATA' => {
+		create_order => 101,
+		create_sql =>
+		  'CREATE INDEX test_table_nodata_idx ON dump_test.test_table (col2) WITH NO DATA;',
+		regexp => qr/^
+			\QCREATE INDEX test_table_nodata_idx ON dump_test.test_table USING btree (col2) WITH NO DATA;\E
+			/xm,
+		like => {
+			%full_runs,
+			%dump_test_schema_runs,
+			only_dump_test_table => 1,
+			section_post_data => 1,
+		},
+		unlike => {
+			exclude_dump_test_schema => 1,
+			exclude_test_table => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	# The same on a partitioned tree, where the deferral is recorded on an
+	# index that has no storage of its own.  Such an index is indisready from
+	# the start, and stays so once REINDEX has populated the partitions and
+	# re-attaching a partition's index has made the tree valid: pg_dump
+	# selects on indisready, so an index left unready here would be dropped
+	# from the dump silently, taking the tree with it and leaving the
+	# partitions' indexes behind as standalone ones.
+	'CREATE INDEX ... WITH NO DATA (partitioned)' => {
+		create_order => 102,
+		create_sql => '
+			CREATE TABLE dump_test.nodata_parted (a int, b text)
+				PARTITION BY RANGE (a);
+			CREATE TABLE dump_test.nodata_parted1 PARTITION OF
+				dump_test.nodata_parted FOR VALUES FROM (0) TO (100);
+			CREATE INDEX nodata_parted_deferred
+				ON dump_test.nodata_parted (a) WITH NO DATA;
+			CREATE INDEX nodata_parted_done
+				ON dump_test.nodata_parted (b) WITH NO DATA;
+			REINDEX INDEX dump_test.nodata_parted_done;
+			DO $$
+			DECLARE c regclass;
+			BEGIN
+				SELECT inhrelid::regclass INTO c FROM pg_inherits
+					WHERE inhparent = \'dump_test.nodata_parted_done\'::regclass;
+				EXECUTE format(
+					\'ALTER INDEX dump_test.nodata_parted_done ATTACH PARTITION %s\', c);
+			END $$;',
+		regexp => qr/^
+			\QCREATE INDEX nodata_parted_deferred ON ONLY dump_test.nodata_parted USING btree (a) WITH NO DATA;\E
+			/xm,
+		like => {
+			%full_runs, %dump_test_schema_runs, section_post_data => 1,
+		},
+		unlike => {
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	# The converted tree: populated by REINDEX and revalidated by the
+	# re-attach, so it is dumped as an ordinary index with no trace of the
+	# clause it was created with.
+	'CREATE INDEX ... WITH NO DATA (partitioned, populated)' => {
+		regexp => qr/^
+			\QCREATE INDEX nodata_parted_done ON ONLY dump_test.nodata_parted USING btree (b);\E
+			/xm,
+		like => {
+			%full_runs, %dump_test_schema_runs, section_post_data => 1,
 		},
 		unlike => {
 			exclude_dump_test_schema => 1,

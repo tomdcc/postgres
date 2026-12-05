@@ -43,11 +43,10 @@ typedef struct
 } ManyTestResource;
 
 /*
- * Current release phase, and priority of last call to the release callback.
+ * Priority of last call to the release callback.
  * This is used to check that the resources are released in correct order.
  */
-static ResourceReleasePhase current_release_phase;
-static uint32 last_release_priority = 0;
+static uint32 last_release_priority PG_USED_FOR_ASSERTS_ONLY = 0;
 
 /* prototypes for local functions */
 static void ReleaseManyTestResource(Datum res);
@@ -214,14 +213,14 @@ test_resowner_many(PG_FUNCTION_ARGS)
 	ManyTestResourceKind *after_kinds;
 
 	/* Sanity check the arguments */
-	if (nkinds < 0)
-		elog(ERROR, "nkinds must be >= 0");
+	if (nkinds <= 0)
+		elog(ERROR, "nkinds must be > 0");
 	if (nremember_bl < 0)
 		elog(ERROR, "nremember_bl must be >= 0");
 	if (nforget_bl < 0 || nforget_bl > nremember_bl)
 		elog(ERROR, "nforget_bl must between 0 and 'nremember_bl'");
 	if (nremember_al < 0)
-		elog(ERROR, "nremember_al must be greater than zero");
+		elog(ERROR, "nremember_al must be >= 0");
 	if (nforget_al < 0 || nforget_al > nremember_al)
 		elog(ERROR, "nforget_al must between 0 and 'nremember_al'");
 
@@ -272,18 +271,15 @@ test_resowner_many(PG_FUNCTION_ARGS)
 
 	/* Start releasing */
 	elog(NOTICE, "releasing resources before locks");
-	current_release_phase = RESOURCE_RELEASE_BEFORE_LOCKS;
 	last_release_priority = 0;
 	ResourceOwnerRelease(resowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
 	Assert(GetTotalResourceCount(before_kinds, nkinds) == 0);
 
 	elog(NOTICE, "releasing locks");
-	current_release_phase = RESOURCE_RELEASE_LOCKS;
 	last_release_priority = 0;
 	ResourceOwnerRelease(resowner, RESOURCE_RELEASE_LOCKS, false, false);
 
 	elog(NOTICE, "releasing resources after locks");
-	current_release_phase = RESOURCE_RELEASE_AFTER_LOCKS;
 	last_release_priority = 0;
 	ResourceOwnerRelease(resowner, RESOURCE_RELEASE_AFTER_LOCKS, false, false);
 	Assert(GetTotalResourceCount(before_kinds, nkinds) == 0);

@@ -1514,7 +1514,7 @@ static char *dequote_file_name(char *fname, int quote_char);
 void
 initialize_readline(void)
 {
-	rl_readline_name = (char *) pset.progname;
+	rl_readline_name = unconstify(char *, pset.progname);
 	rl_attempted_completion_function = psql_completion;
 
 #ifdef USE_FILENAME_QUOTING_FUNCTIONS
@@ -2185,16 +2185,18 @@ match_previous_words(int pattern_id,
 	/* BEGIN GEN_TABCOMPLETE */
 
 /* CREATE */
-	/* complete with something you can create */
-	else if (TailMatches("CREATE"))
+
+	/*
+	 * Complete with something you can create. If CREATE is a privilege name,
+	 * leave it to the GRANT/REVOKE rules below.
+	 */
+	else if (TailMatches("CREATE") &&
+			 !TailMatches("GRANT|REVOKE", "CREATE") &&
+			 !TailMatches("REVOKE", "GRANT", "OPTION", "FOR", "CREATE"))
 	{
 		/* only some object types can be created as part of CREATE SCHEMA */
 		if (HeadMatches("CREATE", "SCHEMA"))
-			COMPLETE_WITH("AGGREGATE", "COLLATION", "DOMAIN", "FUNCTION",
-						  "INDEX", "OPERATOR", "PROCEDURE", "SEQUENCE", "TABLE",
-						  "TEXT SEARCH CONFIGURATION", "TEXT SEARCH DICTIONARY",
-						  "TEXT SEARCH PARSER", "TEXT SEARCH TEMPLATE",
-						  "TRIGGER", "TYPE", "VIEW",
+			COMPLETE_WITH("TABLE", "VIEW", "INDEX", "SEQUENCE", "TRIGGER",
 			/* for INDEX and TABLE/SEQUENCE, respectively */
 						  "UNIQUE", "UNLOGGED");
 		else
@@ -3494,15 +3496,15 @@ match_previous_words(int pattern_id,
 	else if (Matches("CREATE", "DATABASE", MatchAny, "STRATEGY"))
 		COMPLETE_WITH("WAL_LOG", "FILE_COPY");
 
-	/* CREATE DOMAIN --- is allowed inside CREATE SCHEMA, so use TailMatches */
-	else if (TailMatches("CREATE", "DOMAIN", MatchAny))
+	/* CREATE DOMAIN */
+	else if (Matches("CREATE", "DOMAIN", MatchAny))
 		COMPLETE_WITH("AS");
-	else if (TailMatches("CREATE", "DOMAIN", MatchAny, "AS"))
+	else if (Matches("CREATE", "DOMAIN", MatchAny, "AS"))
 		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_datatypes);
-	else if (TailMatches("CREATE", "DOMAIN", MatchAny, "AS", MatchAny))
+	else if (Matches("CREATE", "DOMAIN", MatchAny, "AS", MatchAny))
 		COMPLETE_WITH("COLLATE", "DEFAULT", "CONSTRAINT",
 					  "NOT NULL", "NULL", "CHECK (");
-	else if (TailMatches("CREATE", "DOMAIN", MatchAny, "COLLATE"))
+	else if (Matches("CREATE", "DOMAIN", MatchAny, "COLLATE"))
 		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_collations);
 
 	/* CREATE EXTENSION */
@@ -3847,10 +3849,10 @@ match_previous_words(int pattern_id,
 	else if (Matches("CREATE", "TABLESPACE", MatchAny, "OWNER", MatchAny))
 		COMPLETE_WITH("LOCATION");
 
-/* CREATE TEXT SEARCH --- is allowed inside CREATE SCHEMA, so use TailMatches */
-	else if (TailMatches("CREATE", "TEXT", "SEARCH"))
+/* CREATE TEXT SEARCH */
+	else if (Matches("CREATE", "TEXT", "SEARCH"))
 		COMPLETE_WITH("CONFIGURATION", "DICTIONARY", "PARSER", "TEMPLATE");
-	else if (TailMatches("CREATE", "TEXT", "SEARCH", "CONFIGURATION|DICTIONARY|PARSER|TEMPLATE", MatchAny))
+	else if (Matches("CREATE", "TEXT", "SEARCH", "CONFIGURATION|DICTIONARY|PARSER|TEMPLATE", MatchAny))
 		COMPLETE_WITH("(");
 
 /* CREATE TRANSFORM */
@@ -4299,19 +4301,7 @@ match_previous_words(int pattern_id,
 		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_updatables);
 	/* Complete DELETE FROM <table> */
 	else if (TailMatches("DELETE", "FROM", MatchAny))
-		COMPLETE_WITH("FOR", "USING", "WHERE");
-	/* Complete DELETE FROM <table> FOR with PORTION */
-	else if (TailMatches("DELETE", "FROM", MatchAny, "FOR"))
-		COMPLETE_WITH("PORTION");
-	/* Complete DELETE FROM <table> FOR PORTION with OF */
-	else if (TailMatches("DELETE", "FROM", MatchAny, "FOR", "PORTION"))
-		COMPLETE_WITH("OF");
-	/* Complete DELETE FROM <table> FOR PORTION OF with column names */
-	else if (TailMatches("DELETE", "FROM", MatchAny, "FOR", "PORTION", "OF"))
-		COMPLETE_WITH_ATTR(prev4_wd);
-	/* Complete DELETE FROM <table> FOR PORTION OF <period> with FROM */
-	else if (TailMatches("DELETE", "FROM", MatchAny, "FOR", "PORTION", "OF", MatchAny))
-		COMPLETE_WITH("FROM");
+		COMPLETE_WITH("USING", "WHERE");
 	/* Complete DELETE FROM <table> USING with relations supporting SELECT */
 	else if (TailMatches("DELETE", "FROM", MatchAny, "USING"))
 		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_selectables);
@@ -4360,7 +4350,7 @@ match_previous_words(int pattern_id,
 	else if (Matches("DROP", "INDEX", MatchAny))
 		COMPLETE_WITH("CASCADE", "RESTRICT");
 	else if (Matches("DROP", "INDEX", "CONCURRENTLY", MatchAny))
-		COMPLETE_WITH("CASCADE", "RESTRICT");
+		COMPLETE_WITH("RESTRICT");
 
 	/* DROP MATERIALIZED VIEW */
 	else if (Matches("DROP", "MATERIALIZED"))
@@ -5082,10 +5072,8 @@ match_previous_words(int pattern_id,
 	else if (Matches("REFRESH", "MATERIALIZED", "VIEW", MatchAny, "WITH"))
 		COMPLETE_WITH("NO DATA", "DATA");
 	else if (Matches("REFRESH", "MATERIALIZED", "VIEW", "CONCURRENTLY", MatchAny, "WITH"))
-		COMPLETE_WITH("NO DATA", "DATA");
-	else if (Matches("REFRESH", "MATERIALIZED", "VIEW", MatchAny, "WITH", "NO"))
 		COMPLETE_WITH("DATA");
-	else if (Matches("REFRESH", "MATERIALIZED", "VIEW", "CONCURRENTLY", MatchAny, "WITH", "NO"))
+	else if (Matches("REFRESH", "MATERIALIZED", "VIEW", MatchAny, "WITH", "NO"))
 		COMPLETE_WITH("DATA");
 
 /* REINDEX */
@@ -5366,21 +5354,9 @@ match_previous_words(int pattern_id,
 	/* If prev. word is UPDATE suggest a list of tables */
 	else if (TailMatches("UPDATE"))
 		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_updatables);
-	/* Complete UPDATE <table> with "SET" or "FOR" (for FOR PORTION OF) */
+	/* Complete UPDATE <table> with "SET" */
 	else if (TailMatches("UPDATE", MatchAny))
-		COMPLETE_WITH("FOR", "SET");
-	/* Complete UPDATE <table> FOR with PORTION */
-	else if (TailMatches("UPDATE", MatchAny, "FOR"))
-		COMPLETE_WITH("PORTION");
-	/* Complete UPDATE <table> FOR PORTION with OF */
-	else if (TailMatches("UPDATE", MatchAny, "FOR", "PORTION"))
-		COMPLETE_WITH("OF");
-	/* Complete UPDATE <table> FOR PORTION OF with column names */
-	else if (TailMatches("UPDATE", MatchAny, "FOR", "PORTION", "OF"))
-		COMPLETE_WITH_ATTR(prev4_wd);
-	/* Complete UPDATE <table> FOR PORTION OF <period> with FROM */
-	else if (TailMatches("UPDATE", MatchAny, "FOR", "PORTION", "OF", MatchAny))
-		COMPLETE_WITH("FROM");
+		COMPLETE_WITH("SET");
 	/* Complete UPDATE <table> SET with list of attributes */
 	else if (TailMatches("UPDATE", MatchAny, "SET"))
 		COMPLETE_WITH_ATTR(prev2_wd);

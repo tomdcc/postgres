@@ -255,7 +255,9 @@ void
 read_stream_enable_stats(ReadStream *stream, IOStats *stats)
 {
 	stream->stats = stats;
-	if (stream->stats)
+	/* The same accumulator may span recreated streams of different sizes. */
+	if (stream->stats &&
+		stream->stats->distance_capacity < stream->max_pinned_buffers)
 		stream->stats->distance_capacity = stream->max_pinned_buffers;
 }
 
@@ -1443,6 +1445,9 @@ read_stream_reset(ReadStream *stream)
 	/* Stop looking ahead. */
 	stream->readahead_distance = 0;
 	stream->combine_distance = 0;
+
+	/* Forget pending reads. */
+	stream->pending_read_nblocks = 0;
 
 	/* Forget buffered block number and fast path state. */
 	stream->buffered_blocknum = InvalidBlockNumber;

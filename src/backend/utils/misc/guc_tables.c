@@ -31,6 +31,7 @@
 
 #include "access/commit_ts.h"
 #include "access/gin.h"
+#include "access/htup_details.h"
 #include "access/slru.h"
 #include "access/toast_compression.h"
 #include "access/twophase.h"
@@ -304,6 +305,13 @@ static const struct config_enum_entry backslash_quote_options[] = {
 	{NULL, 0, false}
 };
 
+static const struct config_enum_entry composite_type_mismatch_options[] = {
+	{"error", COMPOSITE_TYPE_MISMATCH_ERROR, false},
+	{"warn", COMPOSITE_TYPE_MISMATCH_WARN, false},
+	{"disabled", COMPOSITE_TYPE_MISMATCH_DISABLED, false},
+	{NULL, 0, false}
+};
+
 /*
  * Although only "on", "off", and "auto" are documented, we accept
  * all the likely variants of "on" and "off".
@@ -513,10 +521,10 @@ static const struct config_enum_entry file_extend_method_options[] = {
 };
 
 static const struct config_enum_entry data_checksums_options[] = {
-	{"on", PG_DATA_CHECKSUM_VERSION, true},
-	{"off", PG_DATA_CHECKSUM_OFF, true},
-	{"inprogress-on", PG_DATA_CHECKSUM_INPROGRESS_ON, true},
-	{"inprogress-off", PG_DATA_CHECKSUM_INPROGRESS_OFF, true},
+	{"on", PG_DATA_CHECKSUM_VERSION, false},
+	{"off", PG_DATA_CHECKSUM_OFF, false},
+	{"inprogress-on", PG_DATA_CHECKSUM_INPROGRESS_ON, false},
+	{"inprogress-off", PG_DATA_CHECKSUM_INPROGRESS_OFF, false},
 	{NULL, 0, false}
 };
 

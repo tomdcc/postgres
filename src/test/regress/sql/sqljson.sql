@@ -48,6 +48,7 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_SCALAR('123');
 SELECT JSON_SERIALIZE();
 SELECT JSON_SERIALIZE(NULL);
 SELECT JSON_SERIALIZE(JSON('{ "a" : 1 } '));
+SELECT JSON_SERIALIZE('{ "a" : 1 } '::jsonb);
 SELECT JSON_SERIALIZE('{ "a" : 1 } ');
 SELECT JSON_SERIALIZE('1');
 SELECT JSON_SERIALIZE('1' FORMAT JSON);
@@ -151,6 +152,17 @@ SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITHOUT UNIQUE);
 SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITH UNIQUE RETURNING jsonb);
 SELECT JSON_OBJECT(1: 1, '2': NULL, '1': 1 ABSENT ON NULL WITHOUT UNIQUE RETURNING jsonb);
 SELECT JSON_OBJECT(1: 1, '2': NULL, '3': 1, 4: NULL, '5': 'a' ABSENT ON NULL WITH UNIQUE RETURNING jsonb);
+
+-- the RETURNING coercion must not pick up the test value of an enclosing CASE
+SELECT CASE 'x' WHEN JSON_OBJECT('a': 'b' RETURNING text) THEN 1 ELSE 0 END;
+
+-- the RETURNING coercion must not prevent inlining of a SQL function
+CREATE FUNCTION json_object_inline_test(text) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$ SELECT $1 || '!' $$;
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT json_object_inline_test(JSON_OBJECT('a': 'b' RETURNING text));
+SELECT json_object_inline_test(JSON_OBJECT('a': 'b' RETURNING text));
+DROP FUNCTION json_object_inline_test(text);
 
 -- BUG: https://postgr.es/m/CADXhmgTJtJZK9A3Na_ry%2BXrq-ghjcejBRhcRMzWZvbd__QdgJA%40mail.gmail.com
 -- datum_to_jsonb_internal() didn't catch keys that are casts instead of a simple scalar
@@ -450,95 +462,6 @@ SELECT JSON_ARRAY(SELECT '{"a": 1}'::text FORMAT JSON);
 \sv json_array_subquery_view
 
 DROP VIEW json_array_subquery_view;
-
--- Test mutability of JSON_OBJECTAGG, JSON_ARRAYAGG, JSON_ARRAY, JSON_OBJECT
-create type comp1 as (a int, b date);
-create domain d_comp1 as comp1;
-create domain mydomain as timestamptz;
-create type mydomainrange as range(subtype=mydomain);
-create type comp3 as (a int, b mydomainrange);
-create table test_mutability(
-	a text[], b timestamp, c timestamptz,
-	d date, f1 comp1[], f2 timestamp[],
-	f3 d_comp1[],
-	f4 mydomainrange[],
-	f5 comp3,
-	f6 mydomainmultirange);
-
--- JSON_OBJECTAGG, JSON_ARRAYAGG are aggregate functions, cannot be used in index
-create index xx on test_mutability(json_objectagg(a: b absent on null with unique keys returning jsonb));
-create index xx on test_mutability(json_objectagg(a: b absent on null with unique keys returning json));
-create index xx on test_mutability(json_arrayagg(a returning jsonb));
-create index xx on test_mutability(json_arrayagg(a returning json));
-
--- jsonb: create expression index via json_array
-create index on test_mutability(json_array(a returning jsonb)); -- ok
-create index on test_mutability(json_array(b returning jsonb)); -- error
-create index on test_mutability(json_array(c returning jsonb)); -- error
-create index on test_mutability(json_array(d returning jsonb)); -- error
-create index on test_mutability(json_array(f1 returning jsonb)); -- error
-create index on test_mutability(json_array(f2 returning jsonb)); -- error
-create index on test_mutability(json_array(f3 returning jsonb)); -- error
-create index on test_mutability(json_array(f4 returning jsonb)); -- error
-create index on test_mutability(json_array(f5 returning jsonb)); -- error
-create index on test_mutability(json_array(f6 returning jsonb)); -- error
-
--- jsonb: create expression index via json_object
-create index on test_mutability(json_object('hello' value a returning jsonb)); -- ok
-create index on test_mutability(json_object('hello' value b returning jsonb)); -- error
-create index on test_mutability(json_object('hello' value c returning jsonb)); -- error
-create index on test_mutability(json_object('hello' value d returning jsonb)); -- error
-create index on test_mutability(json_object('hello' value f1 returning jsonb)); -- error
-create index on test_mutability(json_object('hello' value f2 returning jsonb)); -- error
-create index on test_mutability(json_object('hello' value f3 returning jsonb)); -- error
-create index on test_mutability(json_object('hello' value f4 returning jsonb)); -- error
-create index on test_mutability(json_object('hello' value f5 returning jsonb)); -- error
-create index on test_mutability(json_object('hello' value f6 returning jsonb)); -- error
-
--- data type json doesn't have a default operator class for access method "btree" so
--- we use a generated column to test whether the JSON_ARRAY expression is
--- immutable
-alter table test_mutability add column f10 json generated always as (json_array(a returning json)); -- ok
-alter table test_mutability add column f11 json generated always as (json_array(b returning json)); -- error
-alter table test_mutability add column f11 json generated always as (json_array(c returning json)); -- error
-alter table test_mutability add column f11 json generated always as (json_array(d returning json)); -- error
-alter table test_mutability add column f11 json generated always as (json_array(f1 returning json)); -- error
-alter table test_mutability add column f11 json generated always as (json_array(f2 returning json)); -- error
-alter table test_mutability add column f11 json generated always as (json_array(f3 returning json)); -- error
-alter table test_mutability add column f11 json generated always as (json_array(f4 returning json)); -- error
-alter table test_mutability add column f11 json generated always as (json_array(f5 returning json)); -- error
-alter table test_mutability add column f11 json generated always as (json_array(f6 returning json)); -- error
-
--- data type json doesn't have a default operator class for access method "btree" so
--- we use a generated column to test whether the JSON_OBJECT expression is
--- immutable
-alter table test_mutability add column f11 json generated always as (json_object('hello' value a returning json)); -- ok
-alter table test_mutability add column f12 json generated always as (json_object('hello' value b returning json)); -- error
-alter table test_mutability add column f12 json generated always as (json_object('hello' value c returning json)); -- error
-alter table test_mutability add column f12 json generated always as (json_object('hello' value d returning json)); -- error
-alter table test_mutability add column f12 json generated always as (json_object('hello' value f1 returning json)); -- error
-alter table test_mutability add column f12 json generated always as (json_object('hello' value f2 returning json)); -- error
-alter table test_mutability add column f12 json generated always as (json_object('hello' value f3 returning json)); -- error
-alter table test_mutability add column f12 json generated always as (json_object('hello' value f4 returning json)); -- error
-alter table test_mutability add column f12 json generated always as (json_object('hello' value f5 returning json)); -- error
-alter table test_mutability add column f12 json generated always as (json_object('hello' value f6 returning json)); -- error
-
-drop table test_mutability;
-drop domain d_comp1;
-drop type comp3;
-drop type mydomainrange;
-drop domain mydomain;
-drop type comp1;
-
--- Range/multirange with immutable subtype should be considered immutable
-create type range_int as range(subtype=int);
-create table test_range_immutable(r range_int, m multirange_int);
-create index on test_range_immutable(json_array(r returning jsonb)); -- ok
-create index on test_range_immutable(json_array(m returning jsonb)); -- ok
-create index on test_range_immutable(json_object('key' value r returning jsonb)); -- ok
-create index on test_range_immutable(json_object('key' value m returning jsonb)); -- ok
-drop table test_range_immutable;
-drop type range_int;
 
 -- IS JSON predicate
 SELECT NULL IS JSON;

@@ -38,6 +38,24 @@ sub generate_db
 		"created database with ASCII characters from $from_char to $to_char");
 }
 
+sub generate_unsafe_foreign_connections
+{
+	my ($node, $dbname) = @_;
+
+	# XXX ALTER ... ENABLE stresses the PG17-era subscription upgrade with
+	# unsafe options, but it also fills the server logs with failure messages
+	# from the apply bgworkers.
+	$node->safe_psql(
+		$dbname, qq{
+		CREATE SUBSCRIPTION regress_upgrade_sub_unsafe
+			   CONNECTION 'dbname=regress_doesnotexist sslkeylogfile=./noexist/log'
+			   PUBLICATION foo
+			   WITH (connect = false);
+
+		ALTER SUBSCRIPTION regress_upgrade_sub_unsafe ENABLE;
+	});
+}
+
 # Filter the contents of a dump before its use in a content comparison for
 # upgrade testing. This returns the path to the filtered dump.
 sub filter_dump
@@ -229,6 +247,21 @@ $oldnode->append_conf('postgresql.conf', 'log_statement = none');
 # Set wal_level = replica to run the regression tests in the same
 # wal_level as when 'make check' runs.
 $oldnode->append_conf('postgresql.conf', 'wal_level = replica');
+
+# The OID counter is 8 bytes wide, check that it is carried across the
+# test.  Older versions may not support 8-byte OIDs, so skip in this case.
+my $big_next_oid = '4295067296';    # 2^32 + 100000
+if (!defined($ENV{oldinstall}))
+{
+	command_ok(
+		[
+			'pg_resetwal',
+			'--next-oid' => $big_next_oid,
+			$oldnode->data_dir
+		],
+		'set an 8-byte OID counter in the old instance');
+}
+
 $oldnode->start;
 
 my $result;
@@ -294,6 +327,23 @@ else
 			"--outputdir=$outputdir"
 		],
 		'regression tests in old instance');
+
+	# CVE-2026-14661: push some unsafe options into subscriptions to ensure
+	# that upgrade doesn't fall over if they're encountered.
+	generate_unsafe_foreign_connections($oldnode, 'regression');
+}
+
+# Checks for 8-byte OIDs
+if (!defined($ENV{olddump}))
+{
+	# Table with 8-byte OID values, past 2^32.  toasttest_oid8 is
+	# defined in strings.sql.
+	is( $oldnode->safe_psql(
+			'regression',
+			"SELECT max(pg_column_toast_chunk_id(f1)) > '$big_next_oid'::oid8 FROM toasttest_oid8"
+		),
+		't',
+		'oid8 chunk_ids are past 2^32');
 }
 
 # Initialize a new node for the upgrade.
@@ -428,6 +478,23 @@ push(@dump_command, '--extra-float-digits', '0')
   if ($oldnode->pg_version < 12);
 $newnode->command_ok(\@dump_command, 'dump before running pg_upgrade');
 
+# Count indexes created WITH NO DATA, while the old cluster is still running.
+# pg_upgrade must carry them over still unpopulated, and the dump comparison at
+# the end cannot detect a regression there, because a plain dump deliberately
+# renders a no-data index and a populated one identically.  The fixture comes
+# from the regression suite, which leaves such indexes behind in
+# create_index.sql.
+my $nodata_before = 0;
+if (!defined($ENV{olddump})
+	&& $oldnode->safe_psql(
+		'regression', "SELECT count(*) FROM pg_attribute
+		   WHERE attrelid = 'pg_catalog.pg_index'::regclass
+		     AND attname = 'indisnodata'") eq '1')
+{
+	$nodata_before = $oldnode->safe_psql('regression',
+		"SELECT count(*) FROM pg_index WHERE indisnodata");
+}
+
 # After dumping, update references to the old source tree's regress.so
 # to point to the new tree.
 if (defined($ENV{oldinstall}))
@@ -523,7 +590,7 @@ SKIP:
 		'run of pg_upgrade --check with old instance running');
 }
 
-# Create an invalid database, will be deleted below
+# Create an invalid database
 $oldnode->safe_psql(
 	'postgres', qq(
   CREATE DATABASE regression_invalid;
@@ -532,75 +599,6 @@ $oldnode->safe_psql(
 
 # Upgrade the instance.
 $oldnode->stop;
-
-# Cause a failure at the start of pg_upgrade, this should create the logging
-# directory pg_upgrade_output.d but leave it around.  Keep --check for an
-# early exit.
-command_checks_all(
-	[
-		'pg_upgrade', '--no-sync',
-		'--old-datadir' => $oldnode->data_dir,
-		'--new-datadir' => $newnode->data_dir,
-		'--old-bindir' => $oldbindir . '/does/not/exist/',
-		'--new-bindir' => $newbindir,
-		'--socketdir' => $newnode->host,
-		'--old-port' => $oldnode->port,
-		'--new-port' => $newnode->port,
-		$mode, '--check',
-	],
-	1,
-	[qr{check for ".*?does/not/exist" failed}],
-	[],
-	'run of pg_upgrade --check for new instance with incorrect binary path');
-ok(-d $newnode->data_dir . "/pg_upgrade_output.d",
-	"pg_upgrade_output.d/ not removed after pg_upgrade failure");
-rmtree($newnode->data_dir . "/pg_upgrade_output.d");
-
-# Check that pg_upgrade aborts when encountering an invalid database
-# (However, versions that were out of support by commit c66a7d75e652 don't
-# know how to do this, so skip this test there.)
-SKIP:
-{
-	skip "database invalidation not implemented", 1
-	  if $oldnode->pg_version < 11;
-
-	command_checks_all(
-		[
-			'pg_upgrade', '--no-sync',
-			'--old-datadir' => $oldnode->data_dir,
-			'--new-datadir' => $newnode->data_dir,
-			'--old-bindir' => $oldbindir,
-			'--new-bindir' => $newbindir,
-			'--socketdir' => $newnode->host,
-			'--old-port' => $oldnode->port,
-			'--new-port' => $newnode->port,
-			$mode, '--check',
-		],
-		1,
-		[qr/datconnlimit/],
-		[qr/^$/],
-		'invalid database causes failure');
-	rmtree($newnode->data_dir . "/pg_upgrade_output.d");
-}
-
-# And drop it, so we can continue
-$oldnode->start;
-$oldnode->safe_psql('postgres', 'DROP DATABASE regression_invalid');
-$oldnode->stop;
-
-# The OID counter is 8 bytes wide, check that it is carried.  Older versions
-# may not support 8-byte OIDs, so skip in this case.
-my $big_next_oid = '4295067296';    # 2^32 + 100000
-if (!defined($ENV{oldinstall}))
-{
-	command_ok(
-		[
-			'pg_resetwal',
-			'--next-oid' => $big_next_oid,
-			$oldnode->data_dir
-		],
-		'set an 8-byte OID counter in the old instance');
-}
 
 # --check command works here, cleans up pg_upgrade_output.d.
 command_ok(
@@ -682,6 +680,30 @@ $result = $newnode->safe_psql(
 is( $result,
 	"$original_encoding|$original_provider|$original_datcollate|$original_datctype|$original_datlocale",
 	"check that locales in new cluster match original cluster");
+
+# Test that the invalid database was not upgraded.
+$result = $newnode->safe_psql('postgres',
+	"SELECT count(*) FROM pg_database WHERE datname='regression_invalid'");
+is($result, "0", "check that the invalid database is not upgraded");
+
+# Check that the no-data indexes counted before the upgrade are still
+# unpopulated, and genuinely empty rather than merely flagged.
+if ($nodata_before > 0)
+{
+	is( $newnode->safe_psql(
+			'regression', "SELECT count(*) FROM pg_index WHERE indisnodata"),
+		$nodata_before,
+		'no-data indexes remain unpopulated after pg_upgrade');
+
+	is( $newnode->safe_psql(
+			'regression', q{
+			SELECT count(*) FROM pg_index i
+			  WHERE i.indisnodata
+			    AND (i.indisvalid OR i.indisready
+			         OR pg_relation_size(i.indexrelid) > 0)}),
+		'0',
+		'upgraded no-data indexes are invalid, not ready and empty');
+}
 
 # Second dump from the upgraded instance.
 @dump_command = (
